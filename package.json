@@ -1,6 +1,6 @@
 {
   "name": "zotero-translation-reader",
-  "version": "2.4.46",
+  "version": "2.5.1",
   "description": "Translate PDF papers in Zotero with original math, figures, tables, saved context, and direct ChatGPT browser login without a CLI.",
   "config": {
     "addonName": "Zotero Translation Reader",

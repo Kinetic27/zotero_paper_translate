@@ -1,5 +1,78 @@
 import type { ReadingPage, ReadingMedia } from "./pdfReadingTypes";
 
+type PDFPage = _ZoteroTypes.Reader.PDFPageProxy;
+
+function pageViewport(page: PDFPage, win: Window, scale: number) {
+  return Components.utils.waiveXrays(
+    page.getViewport(Components.utils.cloneInto({ scale }, win)),
+  );
+}
+
+function renderOptions(
+  win: Window,
+  canvas: HTMLCanvasElement,
+  viewport: ReturnType<PDFPage["getViewport"]>,
+) {
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Cannot create a PDF rendering context");
+  const options = Components.utils.waiveXrays(
+    Components.utils.createObjectIn(win),
+  ) as Parameters<PDFPage["render"]>[0] & { canvas: HTMLCanvasElement };
+  options.canvas = Components.utils.waiveXrays(canvas);
+  options.canvasContext = Components.utils.waiveXrays(context);
+  options.viewport = viewport;
+  options.intent = "print";
+  return options;
+}
+
+/** Render only the explicitly requested page, without PDF annotations. */
+export async function renderPageImage(
+  page: PDFPage,
+  win: Window,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const base = pageViewport(page, win, 1);
+  const scale = 2000 / Math.max(base.width, base.height);
+  if (
+    !(base.width > 0 && base.height > 0 && scale > 0 && Number.isFinite(scale))
+  )
+    throw new Error("Invalid PDF page dimensions");
+  const viewport = pageViewport(page, win, scale);
+  const width = Math.round(viewport.width);
+  const height = Math.round(viewport.height);
+  if (!(width > 0 && height > 0 && width <= 2000 && height <= 2000))
+    throw new Error("PDF page exceeds image size limits");
+
+  const canvas = win.document.createElementNS(
+    "http://www.w3.org/1999/xhtml",
+    "canvas",
+  ) as HTMLCanvasElement;
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    const options = renderOptions(win, canvas, viewport);
+    options.annotationMode = 0; // PDF.js AnnotationMode.DISABLE
+    options.background = "#ffffff";
+    const task = Components.utils.waiveXrays(page.render(options));
+    const cancel = () => task.cancel();
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      if (signal.aborted) cancel();
+      await task.promise;
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+    const image = canvas.toDataURL("image/jpeg", 0.9);
+    if (image.length > 6000000 || !/^data:image\/jpeg;base64,./.test(image))
+      throw new Error("Cannot encode this PDF page within the JPEG size limit");
+    return { image, viewport };
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
 /** Use PDF.js's actual font/vector renderer; never infer TeX from extracted text. */
 export async function renderReadingMedia(
   reading: ReadingPage,
@@ -19,25 +92,15 @@ export async function renderReadingMedia(
     "http://www.w3.org/1999/xhtml",
     "canvas",
   ) as HTMLCanvasElement;
-  const viewport = Components.utils.waiveXrays(
-    page.getViewport(Components.utils.cloneInto({ scale: 1.5 }, win)),
-  );
+  const viewport = pageViewport(page, win, 1.5);
   if (!Number.isFinite(viewport.width) || !Number.isFinite(viewport.height))
     throw new Error("PDF media viewport is not finite");
   canvas.width = Math.ceil(viewport.width);
   canvas.height = Math.ceil(viewport.height);
   if (canvas.width * canvas.height > 12000000)
     throw new Error("PDF media page exceeds render pixel limit");
-  const options = Components.utils.waiveXrays(
-    Components.utils.createObjectIn(win),
-  ) as Record<string, unknown>;
-  options.canvas = Components.utils.waiveXrays(canvas);
-  options.canvasContext = Components.utils.waiveXrays(canvas.getContext("2d")!);
-  options.viewport = viewport;
-  options.intent = "print";
-  const task = Components.utils.waiveXrays(
-    page.render(options as unknown as Parameters<typeof page.render>[0]),
-  );
+  const options = renderOptions(win, canvas, viewport);
+  const task = Components.utils.waiveXrays(page.render(options));
   await task.promise;
   const cropRegion = (rects: number[][], padding: number): ReadingMedia => {
     const box = [

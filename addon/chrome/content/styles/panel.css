@@ -66,9 +66,14 @@ __addonElementPrefix__-panel .menulist-label {
   white-space: nowrap;
 }
 
-__addonElementPrefix__-panel #__addonRef__-translate {
+__addonElementPrefix__-panel #__addonRef__-image-mode {
   flex: none;
-  padding: 2px 8px;
+  min-height: 24px;
+  border: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
 }
 
 __addonElementPrefix__-panel .icon-button {
@@ -82,13 +87,36 @@ __addonElementPrefix__-panel .icon-button {
 }
 
 __addonElementPrefix__-panel #__addonRef__-copy-container {
+  border-top: var(--material-border);
+  padding-top: var(--reader-gap);
   flex-wrap: wrap;
+  align-items: flex-start;
 }
 
-__addonElementPrefix__-panel #__addonRef__-copy-container button {
-  flex: 1 1 0;
-  min-width: max-content;
-  padding-inline: 3px;
+__addonElementPrefix__-panel #__addonRef__-copy-menu {
+  flex: none;
+  padding: 2px 5px;
+  min-height: 24px;
+  border-radius: 4px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--reader-border);
+  cursor: pointer;
+}
+
+__addonElementPrefix__-panel #__addonRef__-copy-menu::after {
+  content: "";
+  display: inline-block;
+  margin-inline-start: 5px;
+  border: 4px solid transparent;
+  border-bottom-color: currentColor;
+  vertical-align: 2px;
+}
+
+__addonElementPrefix__-panel #__addonRef__-copy-menu:disabled {
+  color: GrayText;
+  cursor: default;
 }
 
 __addonElementPrefix__-panel .reader-toolbar {
@@ -123,7 +151,7 @@ __addonElementPrefix__-panel .reader-toolbar button {
   cursor: pointer;
 }
 
-__addonElementPrefix__-panel .reader-toolbar [role="switch"] {
+__addonElementPrefix__-panel :is([role="switch"], #__addonRef__-image-mode) {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -131,7 +159,8 @@ __addonElementPrefix__-panel .reader-toolbar [role="switch"] {
   padding-inline: 2px;
 }
 
-__addonElementPrefix__-panel [role="switch"]::before {
+__addonElementPrefix__-panel
+  :is([role="switch"], #__addonRef__-image-mode)::before {
   content: "";
   flex: none;
   width: 20px;
@@ -141,7 +170,8 @@ __addonElementPrefix__-panel [role="switch"]::before {
   border-radius: 6px;
 }
 
-__addonElementPrefix__-panel [role="switch"]::after {
+__addonElementPrefix__-panel
+  :is([role="switch"], #__addonRef__-image-mode)::after {
   content: "";
   position: absolute;
   inset-inline-start: 4px;
@@ -150,12 +180,20 @@ __addonElementPrefix__-panel [role="switch"]::after {
   border-radius: 50%;
 }
 
-__addonElementPrefix__-panel [role="switch"][aria-checked="true"]::before {
+__addonElementPrefix__-panel
+  :is(
+    [role="switch"][aria-checked="true"],
+    #__addonRef__-image-mode[aria-pressed="true"]
+  )::before {
   background: var(--reader-accent);
   border-color: var(--reader-accent);
 }
 
-__addonElementPrefix__-panel [role="switch"][aria-checked="true"]::after {
+__addonElementPrefix__-panel
+  :is(
+    [role="switch"][aria-checked="true"],
+    #__addonRef__-image-mode[aria-pressed="true"]
+  )::after {
   inset-inline-start: 12px;
   border-color: white;
 }
@@ -187,7 +225,7 @@ __addonElementPrefix__-panel .reader-typography input {
   appearance: textfield;
 }
 
-__addonElementPrefix__-panel [role="status"],
+__addonElementPrefix__-panel .page-details,
 __addonElementPrefix__-panel .page-progress {
   flex: 0 0 100%;
   min-width: 0;
@@ -224,17 +262,79 @@ __addonElementPrefix__-panel .reader-toolbar button:disabled {
   cursor: default;
 }
 
-__addonElementPrefix__-panel [role="status"] {
-  color: var(--fill-secondary);
+__addonElementPrefix__-panel .page-details {
+  flex: 1 1 0;
   font-size: 0.95em;
-  line-height: 1.35;
-  max-height: 5.4em;
-  overflow: auto;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
-__addonElementPrefix__-panel [role="status"]:empty {
+__addonElementPrefix__-panel .page-details summary {
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  color: inherit;
+  padding-block: 2px;
+  border-radius: 3px;
+}
+
+__addonElementPrefix__-panel .page-details summary:hover {
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+__addonElementPrefix__-panel .page-details summary::after {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 5px;
+  height: 5px;
+  margin: 0 5px 3px auto;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+__addonElementPrefix__-panel .page-details[open] summary::after {
+  transform: rotate(225deg);
+  margin-block: 3px 0;
+}
+
+__addonElementPrefix__-panel [role="status"] {
+  max-height: 5.6em;
+  overflow: auto;
+  min-width: 0;
+}
+
+__addonElementPrefix__-panel .page-usage {
+  color: var(--reader-accent);
+  font-variant-numeric: tabular-nums;
+  text-wrap: balance;
+  margin-inline-start: auto;
+  max-width: 44%;
+}
+
+__addonElementPrefix__-panel .page-usage:empty,
+__addonElementPrefix__-panel .page-limits:empty {
   display: none;
+}
+
+__addonElementPrefix__-panel .page-facts {
+  padding: 6px 9px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  max-height: min(16em, 30vh);
+  overflow: auto;
+}
+
+__addonElementPrefix__-panel .page-history,
+__addonElementPrefix__-panel .page-limits {
+  white-space: pre-line;
+}
+
+__addonElementPrefix__-panel .page-limits {
+  margin-top: 4px;
+  color: var(--fill-secondary);
 }
 
 __addonElementPrefix__-panel .page-progress {

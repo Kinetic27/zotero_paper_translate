@@ -8,7 +8,8 @@
  * boundary to control progress fragments and final-only response bytes.
  */
 import { ChatGPT } from "../src/modules/services/gpt";
-import type { TranslateTask } from "../src/utils/task";
+import { TRANSCRIPTION_INSTRUCTIONS } from "../src/modules/visionPage";
+import type { ProviderTask } from "../src/utils/task";
 import { getPref, setPref, clearPref } from "../src/utils/prefs";
 import { config } from "../package.json";
 
@@ -29,7 +30,7 @@ if (!(globalThis as { addon?: unknown }).addon) {
 }
 const MOCK = "http://127.0.0.1:23190";
 
-function buildTask(raw: string, service: string): Required<TranslateTask> {
+function buildTask(raw: string, service: string): ProviderTask {
   return {
     id: "test-task",
     type: "title",
@@ -68,6 +69,7 @@ const cleanupKeys = [
   "apiFormat",
   "temperature",
   "customParams",
+  "thinkingLevel",
   "stream",
 ];
 
@@ -201,6 +203,7 @@ async function translateFixture(
   stream: boolean,
   responseText: string,
   progress = false,
+  pageImage?: string,
 ) {
   const path =
     format === "responses"
@@ -219,6 +222,24 @@ async function translateFixture(
   setPref("chatGPT.stream", stream);
   const task = buildTask("Completion contract", "chatgpt");
   task.result = "previous translation";
+  if (pageImage !== undefined) {
+    task.pageImage = pageImage;
+    task.imageModel = "vision-model";
+    task.imageEffort = "medium";
+    task.paperTitle = "private title";
+    setPref(
+      "chatGPT.customParams",
+      JSON.stringify({
+        system: "override",
+        instructions: "override",
+        input: "override",
+        messages: [],
+        tools: [{ type: "web_search" }],
+        reasoning_effort: "low",
+      }),
+    );
+  }
+  let request: Record<string, any> | undefined;
   const previews: string[] = [];
   const original = Zotero.HTTP.request;
   Zotero.HTTP.request = (async (
@@ -229,6 +250,7 @@ async function translateFixture(
     // Leave the native runner's loopback event reporting untouched.
     if (url !== endpoint)
       return original.call(Zotero.HTTP, method, url, options);
+    request = options;
     const xhr = {
       status: 200,
       response: "",
@@ -264,7 +286,7 @@ async function translateFixture(
   } finally {
     Zotero.HTTP.request = original;
   }
-  return { task, error, previews };
+  return { task, error, previews, request };
 }
 
 function assertFailedTranslation(
@@ -306,6 +328,87 @@ describe("ChatGPT API format", function () {
     }
   });
 
+  for (const { format, prefix, suffix } of fixtures) {
+    if (format === "ollama") continue;
+    it(`isolates ${format} image transcription from translation settings`, async function () {
+      const image = "data:image/jpeg;base64,/9j/2Q==";
+      const { task, request, error, previews } = await translateFixture(
+        format,
+        true,
+        prefix + suffix,
+        true,
+        image,
+      );
+      assert.isUndefined(error);
+      assert.equal(task.result, "번역된 문장.");
+      assert.deepEqual(task.providerInfo, {
+        model: "vision-model",
+        effort: "medium",
+      });
+      assert.isTrue(previews.every((text) => text === "previous translation"));
+      assert.equal(request?.logBodyLength, 0);
+      assert.isFalse(request?.debug);
+      assert.isFalse(request?.followRedirects);
+      const body = JSON.parse(request!.body);
+      assert.equal(body.model, "vision-model");
+      assert.notProperty(body, "tools");
+      assert.notProperty(body, "instructions");
+      assert.notInclude(request!.body, task.raw);
+      assert.notInclude(request!.body, "private title");
+      if (format === "anthropic") {
+        assert.equal(request!.headers["x-api-key"], task.secret);
+        assert.equal(body.system, TRANSCRIPTION_INSTRUCTIONS);
+        assert.equal(body.output_config.effort, "medium");
+        assert.deepEqual(body.messages, [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: "image/jpeg",
+                  data: "/9j/2Q==",
+                },
+              },
+            ],
+          },
+        ]);
+      } else {
+        const responses = format === "responses";
+        assert.equal(request!.headers.Authorization, `Bearer ${task.secret}`);
+        assert.equal(
+          responses ? body.reasoning.effort : body.reasoning_effort,
+          "medium",
+        );
+        assert.deepEqual(responses ? body.input : body.messages, [
+          { role: "system", content: TRANSCRIPTION_INSTRUCTIONS },
+          {
+            role: "user",
+            content: responses
+              ? [{ type: "input_image", image_url: image, detail: "high" }]
+              : [{ type: "image_url", image_url: { url: image } }],
+          },
+        ]);
+      }
+      assertFailedTranslation(
+        await translateFixture(format, true, prefix, true, image),
+      );
+    });
+  }
+
+  it("rejects malformed image data before HTTP", async function () {
+    const result = await translateFixture(
+      "openai",
+      false,
+      "",
+      false,
+      "data:image/jpeg;base64,!",
+    );
+    assert.match(String(result.error), /JPEG/);
+    assert.isUndefined(result.request);
+  });
+
   it("accepts any header-safe provider key", function () {
     const validate = ChatGPT.secretValidator!;
     assert.isTrue(validate("proxy-key_123").status);
@@ -317,6 +420,7 @@ describe("ChatGPT API format", function () {
 
   it("sends Anthropic format with stream and parses the text deltas", async function () {
     setPref("chatGPT.stream", true);
+    setPref("chatGPT.thinkingLevel", "high");
     setPref("chatGPT.endPoint", `${MOCK}/v1/messages`);
     setPref("chatGPT.apiFormat", "anthropic");
     const task = buildTask("HELLO ANTHROPIC", "chatgpt");
@@ -326,6 +430,7 @@ describe("ChatGPT API format", function () {
     assert.include(task.result, "xapikey=true");
     assert.include(task.result, "version=2023-06-01");
     assert.include(task.result, "model=mock-model");
+    assert.deepEqual(task.providerInfo, { model: "mock-model" });
     assert.include(task.result, "maxTokens=4000");
     assert.include(task.result, "userText=HELLO ANTHROPIC");
   });
@@ -344,8 +449,11 @@ describe("ChatGPT API format", function () {
 
   it("keeps the default OpenAI format with stream", async function () {
     setPref("chatGPT.stream", true);
+    setPref("chatGPT.thinkingLevel", "high");
     const task = buildTask("HELLO OPENAI", "chatgpt");
     await ChatGPT.translate(task);
+    // No thinking dialect is detected for the mock proxy.
+    assert.deepEqual(task.providerInfo, { model: "mock-model" });
     assert.include(task.result, "path=/v1/chat/completions");
     assert.include(task.result, "auth=true");
     assert.include(task.result, "xapikey=false");
@@ -355,8 +463,18 @@ describe("ChatGPT API format", function () {
 
   it("keeps the default OpenAI format without stream", async function () {
     setPref("chatGPT.stream", false);
+    setPref(
+      "chatGPT.customParams",
+      JSON.stringify({
+        model: "ignored",
+        reasoning_effort: "low",
+        private_field: "test-secret",
+      }),
+    );
     const task = buildTask("HELLO OPENAI", "chatgpt");
     await ChatGPT.translate(task);
+    assert.include(task.result, "model=mock-model");
+    assert.deepEqual(task.providerInfo, { model: "mock-model", effort: "low" });
     assert.include(task.result, "path=/v1/chat/completions");
     assert.include(task.result, "auth=true");
     assert.include(task.result, "userText=HELLO OPENAI");

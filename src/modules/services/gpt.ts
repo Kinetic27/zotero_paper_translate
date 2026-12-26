@@ -10,6 +10,7 @@ import {
 } from "../../utils";
 import { TranslateService } from "./base";
 import { hasSourceTextPlaceholder } from "./gptPrompt";
+import { pageImageBase64, TRANSCRIPTION_INSTRUCTIONS } from "../visionPage";
 
 function getCustomParams(
   prefix: string,
@@ -39,6 +40,36 @@ function getCustomParams(
 }
 
 type ApiFormat = "openai" | "responses" | "anthropic";
+
+function requestedEffort(
+  format: ApiFormat,
+  body: Record<string, any>,
+  thinkingParams: Record<string, any>,
+  level?: string,
+): string | undefined {
+  if (format !== "anthropic" && Object.keys(thinkingParams).length) {
+    const effort =
+      thinkingParams.reasoning_effort ?? thinkingParams.reasoning?.effort;
+    if (effort) return effort;
+    if (thinkingParams.thinking_budget != null) return level;
+    // The remaining dialects send a switch rather than an effort level.
+    return level === "off" ? "off" : "on";
+  }
+  // Only expose known effort values, never arbitrary Custom Request data.
+  const effort =
+    format === "anthropic"
+      ? body.output_config?.effort
+      : format === "responses"
+        ? body.reasoning?.effort
+        : (body.reasoning_effort ?? body.reasoning?.effort);
+  if (
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(
+      effort,
+    )
+  ) {
+    return effort;
+  }
+}
 
 function checkResponse(obj: any) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
@@ -384,18 +415,15 @@ const gptTranslate = async function (
   apiFormat?: string,
   thinkingLevel?: string,
 ) {
-  function transformContent(
-    langFrom: string,
-    langTo: string,
-    sourceText: string,
-  ) {
-    return buildPromptParts(
-      `${prefix}.prompt`,
-      langFrom,
-      langTo,
-      sourceText,
-      data,
-    );
+  const image =
+    data.pageImage === undefined ? undefined : pageImageBase64(data.pageImage);
+  if (image) {
+    model = data.imageModel?.trim() || model;
+    if (!model?.trim()) throw new Error("The ChatGPT model is not set.");
+    thinkingLevel = data.imageEffort?.trim() || "default";
+    if (!["default", "low", "medium", "high"].includes(thinkingLevel)) {
+      throw new Error("Invalid ChatGPT page image reasoning effort.");
+    }
   }
 
   const streamMode = stream ?? true;
@@ -407,11 +435,13 @@ const gptTranslate = async function (
       ? "responses"
       : "openai";
 
-  const refreshHandler = addon.api.getTemporaryRefreshHandler({ task: data });
+  const refreshHandler = image
+    ? undefined
+    : addon.api.getTemporaryRefreshHandler({ task: data });
   const previousResult = data.result;
 
   // The placeholder and streaming text are previews, never a saved success.
-  if (streamMode === false) {
+  if (streamMode === false && refreshHandler) {
     data.result = getString("status-translating");
     refreshHandler();
   }
@@ -426,7 +456,7 @@ const gptTranslate = async function (
             "",
           ),
         );
-        refreshHandler();
+        refreshHandler?.();
       } catch {
         // Callback errors cannot reject Zotero.HTTP.request. Re-parse the
         // entire body after it settles, including frames after a terminal.
@@ -437,50 +467,95 @@ const gptTranslate = async function (
   // Thinking parameters are dialect-specific; custom params are filtered
   // against them so Custom Request stays usable as an escape hatch on
   // endpoints whose provider is not detected
-  const thinkingParams = buildThinkingParams(
+  let thinkingParams = buildThinkingParams(
     apiURL,
     model,
     thinkingLevel ?? "default",
   );
+  // For an explicit image effort on a relay, use the selected API's dialect.
+  if (
+    image &&
+    thinkingLevel !== "default" &&
+    !Object.keys(thinkingParams).length
+  ) {
+    thinkingParams = useResponsesApi
+      ? { reasoning: { effort: thinkingLevel } }
+      : { reasoning_effort: thinkingLevel };
+  }
 
   // Build request body based on API format
-  const { system, user } = transformContent(
-    data.langfrom,
-    data.langto,
-    data.raw,
-  );
+  const { system, user } = image
+    ? {
+        system: TRANSCRIPTION_INSTRUCTIONS,
+        user: useAnthropicApi
+          ? [
+              {
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: "image/jpeg",
+                  data: image,
+                },
+              },
+            ]
+          : useResponsesApi
+            ? [
+                {
+                  type: "input_image",
+                  image_url: data.pageImage,
+                  detail: "high",
+                },
+              ]
+            : [{ type: "image_url", image_url: { url: data.pageImage } }],
+      }
+    : buildPromptParts(
+        `${prefix}.prompt`,
+        data.langfrom,
+        data.langto,
+        data.raw,
+        data,
+      );
   const messages = [
     { role: "system", content: system },
     { role: "user", content: user },
   ];
 
+  // Custom Request can attach tools, persisted conversations or instructions.
+  // Keep transcription isolated from translation-specific parameters.
+  const customParams = image
+    ? {}
+    : getCustomParams(
+        prefix,
+        useAnthropicApi ? ["max_tokens"] : Object.keys(thinkingParams),
+      );
   const requestBody = useAnthropicApi
     ? {
         model: model,
         max_tokens: 4000,
         system: system,
         messages: [{ role: "user", content: user }],
-        temperature: temperature,
+        ...(image && thinkingLevel !== "default"
+          ? { output_config: { effort: thinkingLevel } }
+          : { temperature }),
         stream: streamMode,
-        ...getCustomParams(prefix, ["max_tokens"]),
+        ...customParams,
       }
-    : useResponsesApi
-      ? {
-          model: model,
-          input: messages,
-          temperature: temperature,
-          stream: streamMode,
-          ...thinkingParams,
-          ...getCustomParams(prefix, Object.keys(thinkingParams)),
-        }
-      : {
-          model: model,
-          messages: messages,
-          temperature: temperature,
-          stream: streamMode,
-          ...thinkingParams,
-          ...getCustomParams(prefix, Object.keys(thinkingParams)),
-        };
+    : {
+        model,
+        ...(useResponsesApi ? { input: messages } : { messages }),
+        ...(!image && { temperature }),
+        stream: streamMode,
+        ...thinkingParams,
+        ...customParams,
+      };
+
+  const effort = requestedEffort(
+    format,
+    requestBody,
+    thinkingParams,
+    thinkingLevel,
+  );
+  data.providerInfo = effort ? { model, effort } : { model };
 
   const requestHeaders = useAnthropicApi
     ? {
@@ -508,7 +583,7 @@ const gptTranslate = async function (
     debug: false,
     logBodyLength: 0,
     requestObserver: (xmlhttp: XMLHttpRequest) => {
-      if (streamMode) {
+      if (streamMode && !image) {
         streamCallback(xmlhttp);
       }
     },
@@ -533,10 +608,11 @@ const gptTranslate = async function (
     if (!result.trim())
       throw new Error("ChatGPT returned an empty translation.");
     data.result = result;
-    refreshHandler();
+    refreshHandler?.();
   } catch (error) {
     data.result = previousResult;
-    refreshHandler();
+    refreshHandler?.();
+    if (image) throw new Error("ChatGPT page image transcription failed.");
     throw error;
   }
 };

@@ -26,6 +26,17 @@ declare namespace _ZoteroTypes {
       "fontSize": string;
       "lineHeight": string;
       "autoTranslatePage": boolean;
+      "usePaperTitle": boolean;
+      "usePageImages": boolean;
+      "imageService": string;
+      "imageModel.codex": string;
+      "imageEffort.codex": string;
+      "imageModel.chatgpt": string;
+      "imageEffort.chatgpt": string;
+      "imageModel.claude": string;
+      "imageEffort.claude": string;
+      "imageModel.gemini": string;
+      "imageEffort.gemini": string;
       "showOriginalPage": boolean;
       "splitChar": string;
       "resultRegex": string;

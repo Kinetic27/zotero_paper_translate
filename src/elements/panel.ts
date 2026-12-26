@@ -37,7 +37,7 @@ export class TranslatorPanel extends PluginCEBase {
 <html:div class="reader-menus">
   <hbox id="engine" align="center">
     <menulist id="services" native="true" aria-label="Translation service"><menupopup /></menulist>
-    <button id="translate" label="Read page" tooltiptext="Open the saved page translation, or translate if none exists.&#10;${build}" />
+    <html:button type="button" id="image-mode" aria-pressed="false" aria-label="Use page images for extraction">Image</html:button>
   </hbox>
   <hbox id="language" align="center">
     <menulist id="langfrom" class="lang-menulist" native="true" aria-label="Source language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
@@ -60,18 +60,29 @@ export class TranslatorPanel extends PluginCEBase {
       <button id="retranslate-page" type="button">Translate</button>
       <button id="translate-all" type="button">Translate all</button>
     </div>
-    <p role="status" aria-live="polite"></p>
-    <progress class="page-progress" aria-label="Translation progress" hidden="true"></progress>
   </div>
 </html:div>
 <html:${elementPrefix}-reading-pane id="raw-text" class="page-source" hidden="true" role="region" tabindex="0" aria-label="Current PDF page text" />
 <html:div id="source-separator" class="separator" hidden="true" />
 <html:${elementPrefix}-reading-pane id="result-text" class="page-result" role="region" tabindex="0" aria-label="Current PDF page translation" />
-<hbox id="copy-container" align="center">
-  <html:label data-l10n-id="copy" />
-  <button id="copy-raw" data-l10n-id="copyRaw" />
-  <button id="copy-result" data-l10n-id="copyResult" />
-  <button id="copy-both" data-l10n-id="copyBoth" />
+<hbox id="copy-container" align="start">
+    <details xmlns="http://www.w3.org/1999/xhtml" class="page-details">
+      <summary title="Translation details">
+        <span role="status" aria-live="polite"></span>
+        <span class="page-usage"></span>
+      </summary>
+      <div class="page-facts">
+        <div class="page-history"></div>
+        <div class="page-limits"></div>
+      </div>
+    </details>
+    <html:button id="copy-menu" type="button" aria-haspopup="menu" aria-expanded="false" title="Copy page text&#10;${build}">Copy</html:button>
+    <menupopup id="copy-options">
+      <menuitem id="copy-raw" data-l10n-id="copyRaw" />
+      <menuitem id="copy-result" data-l10n-id="copyResult" />
+      <menuitem id="copy-both" data-l10n-id="copyBoth" />
+    </menupopup>
+    <html:progress class="page-progress" aria-label="Translation progress" hidden="true" />
 </hbox>
 `);
     const menu = content.querySelector("#services menupopup")!;

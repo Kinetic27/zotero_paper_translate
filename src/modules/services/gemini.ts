@@ -5,6 +5,7 @@ import {
   stripThinkingTags,
 } from "../../utils";
 import { TranslateService } from "./base";
+import { pageImageBase64, TRANSCRIPTION_INSTRUCTIONS } from "../visionPage";
 
 const INVALID_KEY_INFO =
   "The API key contains characters that cannot be sent in an HTTP header.";
@@ -177,8 +178,12 @@ function parseGeminiBody(text: string, stream: boolean): string {
 
 const translate = <TranslateService["translate"]>async function (data) {
   const endPoint = getPref("gemini.endPoint");
-  const model = getPref("gemini.model");
-  const thinkingLevel = getPref("gemini.thinkingLevel") as string;
+  const image =
+    data.pageImage === undefined ? undefined : pageImageBase64(data.pageImage);
+  const model = (image && data.imageModel?.trim()) || getPref("gemini.model");
+  const thinkingLevel = image
+    ? data.imageEffort?.trim()
+    : (getPref("gemini.thinkingLevel") as string);
   const stream = getPref("gemini.stream") as boolean;
 
   function getGenerationConfig() {
@@ -212,20 +217,6 @@ const translate = <TranslateService["translate"]>async function (data) {
     return undefined;
   }
 
-  function transformContent(
-    langFrom: string,
-    langTo: string,
-    sourceText: string,
-  ) {
-    return buildPromptParts(
-      "gemini.prompt",
-      langFrom,
-      langTo,
-      sourceText,
-      data,
-    );
-  }
-
   const apiURL = buildGeminiEndpoint(endPoint, model, stream);
 
   if (!data.secret) {
@@ -235,16 +226,27 @@ const translate = <TranslateService["translate"]>async function (data) {
     throw INVALID_KEY_INFO;
   }
 
-  const refreshHandler = addon.api.getTemporaryRefreshHandler({ task: data });
+  const refreshHandler = image
+    ? undefined
+    : addon.api.getTemporaryRefreshHandler({ task: data });
   const previousResult = data.result;
 
-  const { system, user } = transformContent(
-    data.langfrom,
-    data.langto,
-    data.raw,
-  );
+  const prompt = image
+    ? undefined
+    : buildPromptParts(
+        "gemini.prompt",
+        data.langfrom,
+        data.langto,
+        data.raw,
+        data,
+      );
 
   const generationConfig = getGenerationConfig();
+  const thinking = generationConfig?.thinkingConfig;
+  data.providerInfo = { model: String(model).trim() };
+  if (thinking) {
+    data.providerInfo.effort = thinking.thinkingLevel ?? thinkingLevel;
+  }
   const requestOptions = {
     headers: {
       "Content-Type": "application/json",
@@ -254,17 +256,15 @@ const translate = <TranslateService["translate"]>async function (data) {
       contents: [
         {
           role: "user",
-          parts: [
-            {
-              text: user,
-            },
-          ],
+          parts: prompt
+            ? [{ text: prompt.user }]
+            : [{ inlineData: { mimeType: "image/jpeg", data: image } }],
         },
       ],
       system_instruction: {
         parts: [
           {
-            text: system,
+            text: prompt?.system ?? TRANSCRIPTION_INSTRUCTIONS,
           },
         ],
       },
@@ -280,7 +280,7 @@ const translate = <TranslateService["translate"]>async function (data) {
     debug: false,
     requestObserver: (xmlhttp: XMLHttpRequest) => {
       xmlhttp.overrideMimeType("text/plain; charset=utf-8");
-      if (!stream) return;
+      if (!stream || !refreshHandler) return;
 
       let preLength = 0;
       let result = "";
@@ -347,11 +347,12 @@ const translate = <TranslateService["translate"]>async function (data) {
     }
     data.result = result;
     data.status = "success";
-    refreshHandler();
+    refreshHandler?.();
   } catch (error) {
     data.result = previousResult;
     data.status = "fail";
-    refreshHandler();
+    refreshHandler?.();
+    if (image) throw new Error("Gemini page image transcription failed.");
     throw error;
   }
 };

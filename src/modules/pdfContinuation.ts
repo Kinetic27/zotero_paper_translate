@@ -45,6 +45,7 @@ export async function completeReadingPage(
   page: number,
   pageCount: number,
   load: (page: number) => Promise<ReadingPage>,
+  loadScan?: (page: number) => Promise<ReadingPage | undefined>,
 ): Promise<ReadingPage> {
   if (!Number.isInteger(page) || page < 1 || page > pageCount)
     throw new RangeError("Reading page is outside the document");
@@ -123,6 +124,40 @@ export async function completeReadingPage(
           fragment.block.text.trim() && !apparatus.has(fragment.block.kind),
       );
   const id = (fragment: Fragment) => `${fragment.page}:${fragment.index}`;
+  // The seven-page layout window is local only. Request a missing scan
+  // only along a plausible continuation of this page, never for header detection.
+  if (loadScan) {
+    for (const direction of [-1, 1]) {
+      let cursor = page;
+      while (Math.abs(cursor - page) < MAX_PARAGRAPH_PAGES - 1) {
+        const fragments = significant(cursor);
+        if (cursor !== page && fragments.length !== 1) break;
+        const edge = fragments.at(direction < 0 ? 0 : -1)?.block;
+        if (
+          edge?.kind !== "body" ||
+          (direction < 0
+            ? !/^\p{Ll}/u.test(edge.text.trimStart())
+            : complete(edge.text))
+        )
+          break;
+        cursor += direction;
+        if (!normalized.has(cursor)) break;
+        if (!significant(cursor).length) {
+          const scan = await loadScan(cursor);
+          if (!scan) break;
+          normalized.set(cursor, scan);
+        }
+        const other = significant(cursor).at(direction < 0 ? -1 : 0)?.block;
+        if (
+          other?.kind !== "body" ||
+          (direction < 0
+            ? complete(other.text)
+            : !/^\p{Ll}/u.test(other.text.trimStart()))
+        )
+          break;
+      }
+    }
+  }
   const next = new Map<string, Fragment>();
   const previous = new Map<string, Fragment>();
   for (

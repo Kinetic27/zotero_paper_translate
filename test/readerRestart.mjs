@@ -142,11 +142,6 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
         assert.strictEqual(getPref("autoTranslatePage"), expectAuto, stage + ": Auto preference");
         return { panel: panel!, auto, result: panel!.querySelector(".page-result") as HTMLElement & { value: string }, status: panel!.querySelector("[role=status]")! };
       };
-      const translate = (panel: HTMLElement) => {
-        const event = panel.ownerDocument.createEvent("Event");
-        event.initEvent("command", true, false);
-        panel.querySelector("#" + config.addonRef + "-translate")!.dispatchEvent(event);
-      };
       try {
         if (phase === 1) {
           assert.isFalse(Services.prefs.prefHasUserValue(config.prefsPrefix + ".autoTranslatePage"), "A new profile must use the Auto default");
@@ -169,7 +164,7 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
           closeReader();
           stage = "same-process reopen";
           view = await open(false);
-          await wait(() => view.result.value === expected && view.status.textContent!.includes("saved, cached"));
+          await wait(() => view.result.value === expected && view.status.textContent!.includes("saved copy"));
           assert.lengthOf(requests, 1);
           Services.prefs.savePrefFile(null);
           await IOUtils.writeUTF8(${JSON.stringify(statePath)}, JSON.stringify({ libraryID: item.libraryID, key: item.key, previous, file: await fileState() }));
@@ -183,13 +178,16 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
           assert.equal((await fileState()).modified, state.file.modified, "Scaffold data restoration must preserve the PDF identity timestamp");
           stage = "fresh-process restore";
           const view = await open(false);
-          await wait(() => view.result.value === expected && view.status.textContent!.includes("saved, cached"));
+          await wait(() => view.result.value === expected && view.status.textContent!.includes("saved copy"));
+          const history = view.panel.querySelector(".page-history")!.textContent!;
+          assert.include(history, "en → ko · PDF text");
+          assert.include(history, "Translated:");
           assert.lengthOf(requests, 0);
           assert.equal(getPref("fontSize"), "21");
           assert.equal(view.result.style.fontSize, "21px");
-          stage = "cached Translate after restart";
-          translate(view.panel);
-          await wait(() => view.status.textContent!.includes("saved, cached"));
+          stage = "cached Auto after restart";
+          view.auto.click();
+          await wait(() => view.status.textContent!.includes("saved copy"));
           assert.equal(view.result.value, expected);
           assert.lengthOf(requests, 0);
         }

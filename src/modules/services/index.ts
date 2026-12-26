@@ -1,4 +1,5 @@
 import { TranslateService } from "./base";
+import type { ProviderInfo } from "../../utils/task";
 import {
   getString,
   getPref,
@@ -45,6 +46,20 @@ const register: TranslateService[] = [
 ];
 
 export class TranslationServices {
+  // Keep the server's last observation in the addon sandbox, not a panel
+  // window or a saved translation. Account changes invalidate it immediately.
+  private limits?: {
+    usage: NonNullable<ProviderInfo["usage"]>;
+    at: number;
+    revision: string;
+  };
+
+  get codexLimits() {
+    return this.limits?.revision === getPref("codex.accountRevision")
+      ? this.limits
+      : undefined;
+  }
+
   // Keep the translation picker in its deliberate, compact display order.
   // Word dictionaries remain a separate setting, not extra translation choices.
   #services: readonly TranslateService[] = Object.freeze(register);
@@ -61,9 +76,10 @@ export class TranslationServices {
     return this.getAllServices().filter((service) => service.type === type);
   }
 
-  public getServiceNameByID(id: string): string {
+  public getServiceNameByID(id: string, includeBadges = true): string {
     const baseName =
       (getPref(`renameServices.${id}`) as string) || getString(`service-${id}`);
+    if (!includeBadges) return baseName;
     const service = this.getServiceById(id);
     if (!!service?.defaultSecret || !!service?.secretValidator) {
       return baseName + "🗝️";
@@ -217,16 +233,24 @@ export class TranslationServices {
 
       // Run task
       const runner = new TranslateTaskRunner(service.translate);
+      const revision =
+        task.service === "codex"
+          ? String(getPref("codex.accountRevision"))
+          : undefined;
       await runner.run(task);
+      const usage = task.providerInfo?.usage;
+      if (revision !== undefined && usage && task.status === "success") {
+        this.limits = { usage, at: Date.now(), revision };
+      }
 
       // Apply strip empty lines if enabled
       const stripEnabled = getPref("stripEmptyLines") as boolean;
-      if (stripEnabled && task.result) {
+      if (!task.pageImage && stripEnabled && task.result) {
         task.result = stripEmptyLines(task.result, true);
       }
 
       const resultRegex = getPref("resultRegex") as string;
-      if (resultRegex) {
+      if (!task.pageImage && resultRegex) {
         try {
           const regex = new RegExp(resultRegex, "g");
           // Remove all matches

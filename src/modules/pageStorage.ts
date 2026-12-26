@@ -1,9 +1,25 @@
 import { config } from "../../package.json";
 import type { ReadingBlock, ReadingPage } from "./pdfReadingTypes";
 
+export type ModelInfo = {
+  service: string;
+  model?: string;
+  modelName?: string;
+  effort?: string;
+};
+export type PageInfo = ModelInfo & {
+  from: string;
+  to: string;
+  translatedAt: number;
+  mixed?: boolean;
+  image?: ModelInfo;
+  titleUsed?: boolean;
+};
+
 export interface SavedPage {
   source: ReadingPage;
   result: ReadingBlock[];
+  info?: PageInfo;
 }
 
 type StorageContext = { directory: string; identity: string };
@@ -251,10 +267,62 @@ function blocks(value: unknown, page: number, maxText: number): boolean {
   });
 }
 
+function infoText(value: unknown, limit: number, format: RegExp): boolean {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= limit &&
+    value === value.trim() &&
+    format.test(value) &&
+    !/\/\/|\b(?:bearer |sk-[\w-]{9,}|AIza|eyJ[\w-]+\.)/i.test(value)
+  );
+}
+
+export function validModel(value: ObjectValue) {
+  const model = /^[\p{L}\p{M}\p{N} ._+:/@(),[\]-]+$/u;
+  return (
+    infoText(value.service, 128, /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/) &&
+    (value.model === undefined || infoText(value.model, 256, model)) &&
+    (value.modelName === undefined || infoText(value.modelName, 512, model)) &&
+    (value.effort === undefined ||
+      infoText(value.effort, 32, /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/))
+  );
+}
+
+export function validPageInfo(value: unknown): value is PageInfo {
+  const language = /^[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8})*$/;
+  return (
+    object(value) &&
+    keys(value, [
+      "service",
+      "from",
+      "to",
+      "translatedAt",
+      "model",
+      "modelName",
+      "effort",
+      "mixed",
+      "image",
+      "titleUsed",
+    ]) &&
+    validModel(value) &&
+    infoText(value.from, 64, language) &&
+    infoText(value.to, 64, language) &&
+    integer(value.translatedAt, 1, 8640000000000000) &&
+    (value.mixed === undefined || typeof value.mixed === "boolean") &&
+    (value.image === undefined ||
+      (object(value.image) &&
+        keys(value.image, ["service", "model", "modelName", "effort"]) &&
+        validModel(value.image))) &&
+    (value.titleUsed === undefined || typeof value.titleUsed === "boolean")
+  );
+}
+
 function savedPage(value: unknown, page: number): value is SavedPage {
   return (
     object(value) &&
-    keys(value, ["source", "result"]) &&
+    keys(value, ["source", "result", "info"]) &&
+    (value.info === undefined || validPageInfo(value.info)) &&
     object(value.source) &&
     keys(value.source, ["page", "blocks"]) &&
     value.source.page === page &&
@@ -264,6 +332,11 @@ function savedPage(value: unknown, page: number): value is SavedPage {
     Array.isArray(value.source.blocks) &&
     value.result.length === value.source.blocks.length
   );
+}
+
+// Keep schema 1's original checksum input and key order when info is absent.
+function pagePayload({ source, result, info }: ObjectValue | SavedPage) {
+  return info === undefined ? { source, result } : { source, result, info };
 }
 
 function pagePath(context: StorageContext, page: number): string {
@@ -296,6 +369,7 @@ export async function readSavedPage(
         "page",
         "source",
         "result",
+        "info",
         "checksum",
       ]) ||
       value.schema !== 1 ||
@@ -303,7 +377,7 @@ export async function readSavedPage(
       value.page !== page
     )
       return { invalid: true };
-    const record = { source: value.source, result: value.result };
+    const record = pagePayload(value);
     if (value.checksum !== (await sha256(JSON.stringify(record))))
       return { invalid: true };
     return savedPage(record, page) ? { record } : { invalid: true };
@@ -328,13 +402,13 @@ export async function writeSavedPage(
   const path = pagePath(context, page);
   if (!savedPage(record, page))
     throw new TypeError("Invalid saved PDF page record");
+  const payload = pagePayload(record);
   const value = {
     schema: 1,
     identity: context.identity,
     page,
-    source: record.source,
-    result: record.result,
-    checksum: await sha256(JSON.stringify(record)),
+    ...payload,
+    checksum: await sha256(JSON.stringify(payload)),
   };
   if (
     new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_FILE_BYTES

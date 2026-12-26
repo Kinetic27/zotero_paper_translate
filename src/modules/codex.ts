@@ -1,4 +1,5 @@
 import { getPref, setPref } from "../utils/prefs";
+import type { ProviderInfo, TranslateTask } from "../utils/task";
 import { createCodexBrowserLogin, type CodexBrowserLogin } from "./codexOAuth";
 import {
   loadCodexCredentials,
@@ -404,8 +405,13 @@ export function translateWithCodex(
   from: string,
   to: string,
   signal?: AbortSignal,
+  task?: Pick<
+    TranslateTask,
+    "paperTitle" | "pageImage" | "providerInfo" | "imageModel" | "imageEffort"
+  >,
 ): Promise<string> {
   const generation = epoch;
+  const { paperTitle, pageImage } = task ?? {};
   const result = queue.then(() => {
     if (generation !== epoch || signal?.aborted)
       throw new CodexOperationCancelledError();
@@ -413,22 +419,36 @@ export function translateWithCodex(
       throw new Error("Complete or cancel ChatGPT sign-in before translating.");
     return owned(async (active, current) => {
       const models = await availableModels(active, current);
-      const selected = String(getPref("codex.model") || "").trim();
+      const selected = String(
+        (pageImage ? task?.imageModel : getPref("codex.model")) || "",
+      ).trim();
       const model = selected
         ? models.find((entry) => entry.id === selected)
-        : models[0];
+        : pageImage
+          ? models.find((entry) => entry.supportsImage)
+          : models[0];
+      if (pageImage && !model?.supportsImage)
+        throw new Error(
+          "No matching image-capable model. Choose an available image model in Reading settings.",
+        );
       if (!model)
         throw new Error(
           "The selected model is unavailable. Check account and models in service settings.",
         );
       const selectedEffort = String(
-        getPref("codex.reasoningEffort") || "",
+        (pageImage ? task?.imageEffort : getPref("codex.reasoningEffort")) ||
+          "",
       ).trim();
       if (selectedEffort && !model.reasoningEfforts.includes(selectedEffort))
         throw new Error(
           "The selected reasoning effort is unavailable for this model. Choose a supported effort in service settings.",
         );
-      return authorized(active, current, (value) =>
+      const providerInfo: ProviderInfo = {
+        model: model.id,
+        modelName: model.name,
+        ...(selectedEffort ? { effort: selectedEffort } : {}),
+      };
+      const result = await authorized(active, current, (value) =>
         requestCodexTranslation(
           value,
           model.id,
@@ -437,8 +457,12 @@ export function translateWithCodex(
           to,
           selectedEffort || undefined,
           active,
+          { paperTitle, pageImage, providerInfo },
         ),
       );
+      check(active, current);
+      if (task) task.providerInfo = providerInfo;
+      return result;
     }, signal).promise;
   });
   // Cancellation settles only this caller. Keep the scheduled operation at the

@@ -1,7 +1,7 @@
-import { TranslateTask } from "../../utils/task";
+import type { ProviderTask } from "../../utils/task";
 import { TranslateService } from "./base";
 
-async function _google(url: string, data: Required<TranslateTask>) {
+async function _google(url: string, data: ProviderTask) {
   function TL(a: any) {
     const k = "";
     const b = 406644;

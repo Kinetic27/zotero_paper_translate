@@ -72,6 +72,19 @@
       data-l10n-id="pref-reading-autoHint"
       style="padding-left: 18px; margin-bottom: 8px"
     />
+    <html:label>
+      <html:input
+        id="__addonRef__-usePaperTitle"
+        type="checkbox"
+        aria-describedby="__addonRef__-paperTitleHint"
+      />
+      <html:span data-l10n-id="pref-reading-paperTitle" />
+    </html:label>
+    <html:div
+      id="__addonRef__-paperTitleHint"
+      data-l10n-id="pref-reading-paperTitleHint"
+      style="padding-left: 18px; margin-bottom: 8px"
+    />
     <hbox align="center">
       <label
         control="__addonRef__-fontSize"
@@ -98,6 +111,58 @@
         style="width: 80px"
       />
     </hbox>
+    <html:div
+      id="__addonRef__-imagePreferences"
+      role="group"
+      aria-labelledby="__addonRef__-imageServiceLabel"
+      aria-describedby="__addonRef__-imageHint"
+      style="margin-top: 12px"
+    >
+      <html:label>
+        <html:span
+          id="__addonRef__-imageServiceLabel"
+          data-l10n-id="pref-reading-imageService"
+        />
+        <html:select id="__addonRef__-imageService">
+          <html:option value="codex">OpenAI Auth</html:option>
+          <html:option value="chatgpt">ChatGPT API</html:option>
+          <html:option value="claude">Claude</html:option>
+          <html:option value="gemini">Gemini</html:option>
+        </html:select>
+      </html:label>
+      <html:div style="margin: 6px 0">
+        <html:span
+          id="__addonRef__-imageModelLabel"
+          data-l10n-id="pref-reading-imageModel"
+        />
+        <html:select
+          id="__addonRef__-imageModel"
+          aria-labelledby="__addonRef__-imageModelLabel"
+          style="max-width: 240px"
+        >
+          <html:option value="" data-l10n-id="pref-reading-imageAuto" />
+        </html:select>
+        <html:input
+          id="__addonRef__-imageModelOverride"
+          aria-labelledby="__addonRef__-imageModelLabel"
+          type="text"
+          autocomplete="off"
+          hidden="hidden"
+        />
+        <html:label>
+          <html:span data-l10n-id="pref-reading-imageEffort" />
+          <html:select id="__addonRef__-imageEffort">
+            <html:option value="" data-l10n-id="pref-reading-imageDefault" />
+          </html:select>
+        </html:label>
+      </html:div>
+      <html:div id="__addonRef__-imageStatus" role="status" />
+      <html:div
+        id="__addonRef__-imageHint"
+        data-l10n-id="pref-reading-imageHint"
+        style="margin-bottom: 8px"
+      />
+    </html:div>
   </groupbox>
   <groupbox>
     <label><html:h2 data-l10n-id="pref-about"></html:h2></label>

@@ -5,7 +5,28 @@ import { getServiceSecret } from "./secret";
 import { config } from "../../package.json";
 import Addon from "../addon";
 
-export interface TranslateTask {
+export type UsageWindow = {
+  usedPercent: number;
+  windowMinutes?: number;
+  resetAt?: number;
+};
+
+export type ProviderInfo = {
+  model: string;
+  modelName?: string;
+  effort?: string;
+  usage?: { primary?: UsageWindow; secondary?: UsageWindow };
+};
+
+type PageOptions = {
+  paperTitle?: string;
+  pageImage?: string;
+  imageModel?: string;
+  imageEffort?: string;
+  providerInfo?: ProviderInfo;
+};
+
+export interface TranslateTask extends PageOptions {
   /**
    * Task id.
    */
@@ -96,8 +117,10 @@ export interface TranslateTask {
   processed?: boolean;
 }
 
+export type ProviderTask = Required<Omit<TranslateTask, keyof PageOptions>> &
+  PageOptions;
 export type TranslateTaskProcessor = (
-  data: Required<TranslateTask>,
+  data: ProviderTask,
 ) => Promise<void> | void;
 
 export class TranslateError extends Error {}
@@ -121,7 +144,15 @@ function maskAccessToken(token: string): string {
 }
 
 export function sanitizeTaskForLog(task: TranslateTask): TranslateTask {
-  const { signal, ...logTask } = task;
+  const {
+    signal,
+    paperTitle,
+    pageImage,
+    imageModel,
+    imageEffort,
+    providerInfo,
+    ...logTask
+  } = task;
   return {
     ...logTask,
     ...(task.secret ? { secret: maskAccessToken(task.secret) } : {}),
@@ -162,9 +193,10 @@ export class TranslateTaskRunner {
 
     data.secret = getServiceSecret(data.service);
     data.status = "processing";
+    delete data.providerInfo;
     try {
       ztoolkit.log(sanitizeTaskForLog(data));
-      await this.processor(data as Required<TranslateTask>);
+      await this.processor(data as ProviderTask);
       data.status = "success";
     } catch (e) {
       if (e instanceof TranslateError) {

@@ -1,7 +1,14 @@
 import { config } from "../package.json";
 import type Addon from "../src/addon";
+import { bindImagePreferences } from "../src/modules/imagePreferences";
 import { elementPrefix } from "../src/utils/elementIdentity";
-import { clearPref, getPref, setPref } from "../src/utils/prefs";
+import {
+  clearPref,
+  getPref,
+  registerPrefObserver,
+  setPref,
+  unregisterPrefObserver,
+} from "../src/utils/prefs";
 import {
   closeServiceSettingsDialogs,
   createServiceSettingsDialog,
@@ -83,6 +90,8 @@ describe("Reader-focused preferences", function () {
       "dictSource",
       "annotationTagContent",
       "autoTranslatePage",
+      "usePaperTitle",
+      "imageService",
       "fontSize",
       "lineHeight",
     ];
@@ -102,6 +111,8 @@ describe("Reader-focused preferences", function () {
     try {
       setPref("translateSource", "googleapi");
       setPref("autoTranslatePage", false);
+      setPref("usePaperTitle", true);
+      setPref("imageService", "chatgpt");
       setPref("sourceLanguage", "en-US");
       setPref("targetLanguage", "ko-KR");
       setPref(
@@ -141,23 +152,26 @@ describe("Reader-focused preferences", function () {
         0,
         "Legacy feature options must be removed, not hidden",
       );
-      const auto = doc.getElementById(
-        id("autoTranslatePage"),
-      ) as HTMLInputElement;
-      assert.lengthOf(root.querySelectorAll('input[type="checkbox"]'), 1);
-      assert.isFalse(auto.checked, "Respect a saved opt-out on open");
-      const autoHint = doc.getElementById(
-        auto.getAttribute("aria-describedby")!,
-      )!;
-      await wait(() => !!autoHint.textContent?.trim());
-      auto.click();
-      assert.isTrue(getPref("autoTranslatePage"));
-      auto.click();
-      assert.isFalse(getPref("autoTranslatePage"));
-      setPref("autoTranslatePage", true);
-      await wait(() => auto.checked);
-      setPref("autoTranslatePage", false);
-      await wait(() => !auto.checked);
+      assert.lengthOf(root.querySelectorAll('input[type="checkbox"]'), 2);
+      for (const [key, initial] of [
+        ["autoTranslatePage", false],
+        ["usePaperTitle", true],
+      ] as const) {
+        const input = doc.getElementById(id(key)) as HTMLInputElement;
+        assert.strictEqual(input.checked, initial, key);
+        const hint = doc.getElementById(
+          input.getAttribute("aria-describedby")!,
+        )!;
+        await wait(() => !!hint.textContent?.trim());
+        input.click();
+        assert.strictEqual(getPref(key), !initial, key);
+        input.click();
+        assert.strictEqual(getPref(key), initial, key);
+        setPref(key, !initial);
+        await wait(() => input.checked === !initial);
+        setPref(key, initial);
+        await wait(() => input.checked === initial);
+      }
       for (const name of [
         "wordServices",
         "manageKeys",
@@ -320,6 +334,160 @@ describe("Reader-focused preferences", function () {
       setPref("fontSize", "23");
       await wait(() => font.value === "23");
     } finally {
+      if (window && !window.closed) window.close();
+      for (const [key, value] of previous) {
+        if (value === undefined) clearPref(key);
+        else setPref(key, value);
+      }
+    }
+  });
+
+  it("keeps image choices separate and revokes consent before switching providers", async function () {
+    const keys = [
+      "imageService",
+      "usePageImages",
+      "imageModel.chatgpt",
+      "imageEffort.chatgpt",
+      "imageModel.claude",
+      "imageEffort.claude",
+      "imageModel.codex",
+      "imageEffort.codex",
+      "translateSource",
+      "chatGPT.model",
+      "codex.model",
+      "codex.reasoningEffort",
+    ];
+    const previous = new Map(keys.map((key) => [key, getPref(key)]));
+    let window: Window | null = null;
+    let release: (() => void) | undefined;
+    let observer: symbol | undefined;
+    try {
+      setPref("imageService", "chatgpt");
+      setPref("usePageImages", true);
+      setPref("imageModel.chatgpt", "");
+      setPref("imageEffort.chatgpt", "");
+      setPref("imageModel.claude", "claude-image");
+      setPref("imageEffort.claude", "medium");
+      setPref("imageModel.codex", "vision-b");
+      setPref("imageEffort.codex", "high");
+      const pane = Zotero.PreferencePanes.pluginPanes.find(
+        (pane) => pane.pluginID === config.addonID,
+      )!;
+      window = Zotero.Utilities.Internal.openPreferences(pane.id!);
+      const id = (name: string) => `#${config.addonRef}-${name}`;
+      await waitFor(() => !!window!.document.querySelector(id("langto")));
+      const doc = window!.document;
+      const root = doc.querySelector(id("imagePreferences"))!;
+      const override = root.querySelector<HTMLInputElement>(
+        id("imageModelOverride"),
+      )!;
+      await waitFor(() => !!override.placeholder && !override.hidden);
+      assert.isNotEmpty(root.querySelector(id("imageHint"))!.textContent);
+      assert.isEmpty(override.value);
+      const change = (
+        control: HTMLInputElement | HTMLSelectElement,
+        value: string,
+      ) => {
+        control.value = value;
+        const event = doc.createEvent("Event");
+        event.initEvent("change", true, false);
+        control.dispatchEvent(event);
+      };
+      const values = (control: HTMLSelectElement) =>
+        Array.from(control.options, (item) => item.getAttribute("value"));
+      const provider = root.querySelector<HTMLSelectElement>(
+        id("imageService"),
+      )!;
+      const level = root.querySelector<HTMLSelectElement>(id("imageEffort"))!;
+      assert.deepEqual(values(provider), [
+        "codex",
+        "chatgpt",
+        "claude",
+        "gemini",
+      ]);
+      assert.deepEqual(values(level), ["", "low", "medium", "high"]);
+      change(override, "  api-image  ");
+      change(level, "low");
+      assert.isTrue(getPref("usePageImages"));
+      const consent: unknown[] = [];
+      observer = registerPrefObserver("imageService", () => {
+        consent.push(getPref("usePageImages"));
+      });
+      change(provider, "claude");
+      assert.deepEqual(consent, [false]);
+      assert.equal(override.value, "claude-image");
+      assert.equal(level.value, "medium");
+      change(override, " ");
+      change(level, "");
+      change(provider, "chatgpt");
+      assert.equal(override.value, "api-image");
+      assert.equal(level.value, "low");
+      assert.equal(getPref("imageModel.claude"), "");
+      assert.equal(getPref("imageEffort.claude"), "");
+
+      // Bind a copy of the native controls with a controlled account catalog.
+      const copy = root.cloneNode(true) as Element;
+      const service = copy.querySelector<HTMLSelectElement>(
+        id("imageService"),
+      )!;
+      const model = copy.querySelector<HTMLSelectElement>(id("imageModel"))!;
+      const effort = copy.querySelector<HTMLSelectElement>(id("imageEffort"))!;
+      const catalog = [
+        { id: "text", supportsImage: false, reasoningEfforts: ["low"] },
+        { id: "vision-a", supportsImage: true, reasoningEfforts: ["minimal"] },
+        { id: "vision-b", supportsImage: true, reasoningEfforts: ["high"] },
+      ].map((item, priority) => ({ ...item, name: item.id, priority }));
+      let signal: AbortSignal | undefined;
+      let resolve!: (models: typeof catalog) => void;
+      let fail = false;
+      release = bindImagePreferences(copy, async (active) => {
+        signal = active;
+        if (fail) throw new Error("offline");
+        return new Promise<typeof catalog>((done) => {
+          resolve = done;
+        });
+      });
+      change(service, "codex");
+      assert.isTrue(model.disabled);
+      change(service, "chatgpt");
+      assert.isTrue(signal!.aborted);
+      resolve(catalog);
+      await Zotero.Promise.delay(10);
+      assert.equal(effort.value, "low");
+      assert.isTrue(model.hidden);
+      fail = true;
+      change(service, "codex");
+      await waitFor(
+        () => copy.querySelector(id("imageStatus"))!.textContent === "offline",
+      );
+      assert.equal(getPref("imageModel.codex"), "vision-b");
+      assert.equal(getPref("imageEffort.codex"), "high");
+      change(service, "chatgpt");
+      fail = false;
+      change(service, "codex");
+      resolve(catalog);
+      await waitFor(() => !model.disabled);
+      assert.deepEqual(values(model), ["", "vision-a", "vision-b"]);
+      assert.equal(model.value, "vision-b");
+      assert.deepEqual(values(effort), ["", "high"]);
+      assert.equal(effort.value, "high");
+      change(model, "");
+      assert.deepEqual(values(effort), ["", "minimal"]);
+      assert.equal(getPref("imageEffort.codex"), "");
+      change(effort, "minimal");
+      assert.equal(getPref("imageModel.codex"), "");
+      assert.equal(getPref("imageEffort.codex"), "minimal");
+      for (const key of [
+        "translateSource",
+        "chatGPT.model",
+        "codex.model",
+        "codex.reasoningEffort",
+      ]) {
+        assert.equal(getPref(key), previous.get(key), key);
+      }
+    } finally {
+      release?.();
+      if (observer) unregisterPrefObserver(observer);
       if (window && !window.closed) window.close();
       for (const [key, value] of previous) {
         if (value === undefined) clearPref(key);

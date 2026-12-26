@@ -235,6 +235,7 @@ export const Codex: TranslateService = {
       data.langfrom,
       data.langto,
       data.signal,
+      data,
     );
   },
   config(settings) {

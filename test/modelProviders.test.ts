@@ -8,7 +8,8 @@
  */
 import { Claude } from "../src/modules/services/claude";
 import { Gemini } from "../src/modules/services/gemini";
-import type { TranslateTask } from "../src/utils/task";
+import { TRANSCRIPTION_INSTRUCTIONS } from "../src/modules/visionPage";
+import type { ProviderTask } from "../src/utils/task";
 import { getPref, setPref, clearPref } from "../src/utils/prefs";
 import { config } from "../package.json";
 
@@ -24,7 +25,7 @@ if (!(globalThis as { addon?: unknown }).addon) {
 }
 const MOCK = "http://127.0.0.1:23190";
 
-function buildTask(raw: string, service: string): Required<TranslateTask> {
+function buildTask(raw: string, service: string): ProviderTask {
   return {
     id: "test-task",
     type: "title",
@@ -94,6 +95,7 @@ describe("Claude and Gemini provider endpoints", function () {
     await Claude.translate(task);
     assert.include(task.result, "path=/v1/messages");
     assert.include(task.result, "model=claude-custom-model");
+    assert.deepEqual(task.providerInfo, { model: "claude-custom-model" });
     assert.include(task.result, "xapikey=true");
     assert.include(task.result, "xapikeyValue=test-secret");
     // The fixture splits the echoed request into two text blocks around a
@@ -125,10 +127,17 @@ describe("Claude and Gemini provider endpoints", function () {
     setPref("claude.temperature", "0.3");
     setPref("claude.maxTokens", "4000");
     setPref("claude.stream", true);
+    setPref("claude.thinkingLevel", "medium");
     const task = buildTask("HELLO CLAUDE STREAM", "claude");
     await Claude.translate(task);
     assert.include(task.result, "path=/v1/messages");
     assert.include(task.result, "model=claude-custom-model");
+    assert.include(task.result, "thinking=enabled");
+    assert.include(task.result, "maxTokens=9216");
+    assert.deepEqual(task.providerInfo, {
+      model: "claude-custom-model",
+      effort: "medium",
+    });
     assert.include(task.result, "userText=HELLO CLAUDE STREAM");
     assert.notInclude(task.result, "ignore me");
     assert.notInclude(task.result, "opaque stream reasoning");
@@ -146,6 +155,7 @@ describe("Claude and Gemini provider endpoints", function () {
       "path=/proxy/models/gemini-custom-model:generateContent",
     );
     assert.include(task.result, "model=gemini-custom-model");
+    assert.deepEqual(task.providerInfo, { model: "gemini-custom-model" });
     assert.include(task.result, "xgoogkey=true");
     assert.include(task.result, "xgoogkeyValue=test-secret");
     assert.include(task.result, "userText=HELLO GEMINI");
@@ -156,19 +166,25 @@ describe("Claude and Gemini provider endpoints", function () {
 
   it("preserves the Gemini query and fragmented UTF-8 text without leaking thoughts", async function () {
     setPref("gemini.endPoint", `${MOCK}/proxy?tenant=abc`);
-    setPref("gemini.model", "gemini-custom-model");
+    setPref("gemini.model", " gemini-3-custom-model ");
+    setPref("gemini.thinkingLevel", "off");
     setPref("gemini.prompt", "${sourceText}");
     setPref("gemini.stream", true);
     const task = buildTask("HELLO GEMINI STREAM", "gemini");
     await Gemini.translate(task);
     assert.include(
       task.result,
-      "path=/proxy/models/gemini-custom-model:streamGenerateContent?tenant=abc&alt=sse",
+      "path=/proxy/models/gemini-3-custom-model:streamGenerateContent?tenant=abc&alt=sse",
     );
+    assert.include(task.result, '"thinkingLevel":"minimal"');
+    assert.deepEqual(task.providerInfo, {
+      model: "gemini-3-custom-model",
+      effort: "minimal",
+    });
     assert.include(task.result, "xgoogkeyValue=test-secret");
     assert.include(task.result, "userText=HELLO GEMINI STREAM");
     assert.include(task.result, "번역");
-    assert.match(task.result, /model=gemini-custom-model/);
+    assert.match(task.result, /model=gemini-3-custom-model/);
     assert.notInclude(task.result, "생각");
     assert.notInclude(task.result, "internal thought");
   });
@@ -279,6 +295,105 @@ describe("Claude and Gemini provider endpoints", function () {
   };
   const geminiSSE = (payloads: unknown[]) =>
     payloads.map((payload) => `data: ${JSON.stringify(payload)}\n\n`).join("");
+
+  for (const service of ["claude", "gemini"] as const) {
+    it(`${service} sends only the page image for transcription`, async function () {
+      const claude = service === "claude";
+      const provider = claude ? Claude : Gemini;
+      setPref(`${service}.endPoint`, MOCK);
+      setPref(`${service}.model`, "text-model");
+      setPref(`${service}.thinkingLevel`, "high");
+      setPref(`${service}.stream`, false);
+      const task = buildTask("dummy source", service);
+      task.paperTitle = "private title";
+      task.pageImage = "data:image/jpeg;base64,/9j/2Q==";
+      task.imageModel = claude ? "claude-vision" : "gemini-3-vision";
+      task.imageEffort = "low";
+      const original = Zotero.HTTP.request;
+      const requests: { url: string; options: Record<string, any> }[] = [];
+      try {
+        Zotero.HTTP.request = async (...args: Parameters<typeof original>) => {
+          requests.push({ url: String(args[1]), options: args[2] ?? {} });
+          return {
+            status: 200,
+            responseText: JSON.stringify(
+              claude ? claudeMessage : geminiComplete,
+            ),
+          } as XMLHttpRequest;
+        };
+        await provider.translate(task);
+        assert.equal(task.result, "partial translation");
+        assert.deepEqual(task.providerInfo, {
+          model: task.imageModel,
+          effort: "low",
+        });
+        const { url, options } = requests[0];
+        assert.isFalse(options.debug);
+        assert.isFalse(options.followRedirects);
+        assert.equal(options.logBodyLength, 0);
+        assert.notInclude(options.body, task.raw);
+        assert.notInclude(options.body, task.paperTitle);
+        const body = JSON.parse(options.body);
+        if (claude) {
+          assert.equal(url, `${MOCK}/v1/messages`);
+          assert.equal(options.headers["x-api-key"], task.secret);
+          assert.equal(body.model, task.imageModel);
+          assert.equal(body.system, TRANSCRIPTION_INSTRUCTIONS);
+          assert.equal(body.thinking.budget_tokens, 2048);
+          assert.deepEqual(body.messages, [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "image",
+                  source: {
+                    type: "base64",
+                    media_type: "image/jpeg",
+                    data: "/9j/2Q==",
+                  },
+                },
+              ],
+            },
+          ]);
+        } else {
+          assert.equal(url, `${MOCK}/models/gemini-3-vision:generateContent`);
+          assert.equal(options.headers["x-goog-api-key"], task.secret);
+          assert.equal(
+            body.system_instruction.parts[0].text,
+            TRANSCRIPTION_INSTRUCTIONS,
+          );
+          assert.equal(
+            body.generationConfig.thinkingConfig.thinkingLevel,
+            "low",
+          );
+          assert.deepEqual(body.contents, [
+            {
+              role: "user",
+              parts: [
+                { inlineData: { mimeType: "image/jpeg", data: "/9j/2Q==" } },
+              ],
+            },
+          ]);
+        }
+
+        task.imageModel = task.imageEffort = "";
+        await provider.translate(task);
+        assert.deepEqual(task.providerInfo, { model: "text-model" });
+
+        task.pageImage = "";
+        let failure: unknown;
+        try {
+          await provider.translate(task);
+        } catch (error) {
+          failure = error;
+        }
+        assert.match(String(failure), /JPEG/);
+        assert.lengthOf(requests, 2);
+      } finally {
+        Zotero.HTTP.request = original;
+      }
+    });
+  }
 
   it("accepts completed Gemini proxy JSON bodies in streaming mode", async function () {
     setPref("gemini.endPoint", MOCK);

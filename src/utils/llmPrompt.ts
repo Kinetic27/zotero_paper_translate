@@ -12,7 +12,7 @@ export function buildPromptParts(
   langFrom: string,
   langTo: string,
   sourceText: string,
-  data: Required<TranslateTask>,
+  data: Pick<TranslateTask, "itemId">,
 ): { system: string; user: string } {
   const prompt = getPref(prefKey) as string;
   const marker = "${sourceText}";

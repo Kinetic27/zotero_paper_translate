@@ -15,7 +15,7 @@ const longPageText = Array(40)
  * Stubbed provider HTTP proves request routing, response publication and lifecycle,
  * not live translation quality, installed-version compatibility or the user's UI.
  */
-function makePDF() {
+function makePDF(extraScan = false) {
   const texts = [
     "First|page~text\n| ~\n}",
     "Second page text",
@@ -23,6 +23,7 @@ function makePDF() {
     ...Array.from({ length: 12 }, (_, i) => `Cache page ${i}`),
     longPageText,
   ];
+  if (extraScan) texts[5] = "";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     `<< /Type /Pages /Kids [${texts.map((_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${texts.length} >>`,
@@ -75,6 +76,27 @@ async function until(
     if (Date.now() > deadline) assert.fail(message);
     await Zotero.Promise.delay(25);
   }
+}
+
+async function pageChecksum(record: {
+  source: unknown;
+  result: unknown;
+  info?: unknown;
+}) {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({
+      source: record.source,
+      result: record.result,
+      info: record.info,
+    }),
+  );
+  const digest = await Zotero.getMainWindow().crypto.subtle.digest(
+    "SHA-256",
+    bytes,
+  );
+  return Array.from(new Uint8Array(digest), (value) =>
+    value.toString(16).padStart(2, "0"),
+  ).join("");
 }
 
 describe("PDF page reader with stubbed provider HTTP", function () {
@@ -243,10 +265,15 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       .querySelector<HTMLButtonElement>(`#${config.addonRef}-retranslate-page`)!
       .click();
   }
-  function translate() {
-    body
-      .querySelector(`#${config.addonRef}-translate`)!
-      .dispatchEvent(new (Zotero.getMainWindow() as any).Event("command"));
+  async function autoRestore() {
+    const automatic = getPref("autoTranslatePage");
+    enable(false);
+    enable(true);
+    await until(
+      () => status.textContent!.includes("saved copy"),
+      "Auto should reuse this page",
+    );
+    if (!automatic) enable(false);
   }
 
   it("fills the native reader viewport with sibling plugin sections after resize and reopen without translation requests", async function () {
@@ -474,8 +501,8 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     const original = body.querySelector(".page-source") as HTMLElement;
     assert.include(
       body
-        .querySelector(`#${config.addonRef}-translate`)!
-        .getAttribute("tooltiptext")!,
+        .querySelector(`#${config.addonRef}-copy-menu`)!
+        .getAttribute("title")!,
       version,
       "Identify the UI constructor actually rendering, not merely manifest metadata",
     );
@@ -564,7 +591,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     assert.isNull(body.querySelector(`#${config.addonRef}-auto-container`));
     assert.isNull(body.querySelector(`#${config.addonRef}-concat-container`));
     assert.lengthOf(body.querySelectorAll(`${elementPrefix}-reading-pane`), 2);
-    translate();
+    reread();
     await until(() => /· saved|empty translation/.test(status.textContent!));
     assert.deepEqual(
       requests,
@@ -574,14 +601,13 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     assert.equal(result.value, "번역 결과");
     assert.include(status.textContent!, "· saved");
     const firstTranslationCount = requests.length;
-    translate();
-    await until(() => status.textContent!.includes("saved"));
+    await autoRestore();
     assert.equal(
       requests.length,
       firstTranslationCount,
-      "Translate reuses saved pages instead of spending another request",
+      "Auto reuses saved pages instead of spending another request",
     );
-    assert.include(status.textContent!, "saved, cached");
+    assert.equal(status.textContent, "Page 1/16 · Google(API) · saved copy");
     const previousFont = getPref("fontSize") as string;
     setPref("fontSize", "18");
     await until(() => result.style.fontSize === "18px");
@@ -604,8 +630,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     font.dispatchEvent(fontChange);
     await until(() => result.style.fontSize === "22px");
     assert.equal(getPref("fontSize"), "22");
-    translate();
-    await until(() => status.textContent!.includes("saved, cached"));
+    await autoRestore();
     assert.equal(
       requests.length,
       firstTranslationCount,
@@ -670,9 +695,19 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       ["result", "번역 결과"],
       ["both", "First page text\n----\n번역 결과"],
     ]) {
-      body
-        .querySelector(`#${config.addonRef}-copy-${mode}`)!
-        .dispatchEvent(new (Zotero.getMainWindow() as any).Event("command"));
+      const menu = body.querySelector<HTMLButtonElement>(
+        `#${config.addonRef}-copy-menu`,
+      )!;
+      const popup = body.querySelector(
+        `#${config.addonRef}-copy-options`,
+      )! as XULMenuPopupElement;
+      assert.isFalse(menu.disabled);
+      menu.click();
+      await until(() => popup.state === "open", "Open the footer Copy menu");
+      const option = popup.querySelector(`#${config.addonRef}-copy-${mode}`)!;
+      assert.isNotEmpty(option.getAttribute("label"));
+      popup.activateItem(option);
+      await until(() => popup.state === "closed");
       assert.equal(
         Zotero.Utilities.Internal.getClipboard("text/plain"),
         expected,
@@ -698,7 +733,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     );
     await until(
       () =>
-        status.textContent!.includes("googleapi") &&
+        status.textContent!.includes("Google(API)") &&
         result.value === "번역 결과",
     );
     const selection = addTranslateTask(
@@ -737,7 +772,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     )!;
     const batchStatus = panel.querySelector("[role=status]")!;
     try {
-      await until(() => batchStatus.textContent!.includes("saved, cached"));
+      await until(() => batchStatus.textContent!.includes("saved copy"));
       all.click();
       await until(() => all.textContent === "Cancel");
       reread();
@@ -746,14 +781,13 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       await until(() =>
         batchStatus.textContent!.includes("Translate all stopped"),
       );
-      translate();
-      await until(() => status.textContent!.includes("saved"));
+      await autoRestore();
       assert.equal(
         requests.length,
         before,
-        "Read page must still reuse the saved record",
+        "Auto must still reuse the saved record",
       );
-      assert.include(status.textContent!, "saved, cached");
+      assert.include(status.textContent!, "saved copy");
 
       fail = true;
       application.pdfViewer!.currentPageNumber = 4;
@@ -784,7 +818,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         );
       }
       fail = false;
-      translate();
+      reread();
       await until(
         () =>
           result.value === "번역 결과" &&
@@ -918,8 +952,8 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       );
       assert.include(
         panel
-          .querySelector(`#${config.addonRef}-translate`)!
-          .getAttribute("tooltiptext")!,
+          .querySelector(`#${config.addonRef}-copy-menu`)!
+          .getAttribute("title")!,
         version,
       );
       const oldFont = getPref("fontSize") as string;
@@ -1062,7 +1096,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       for (const width of [596, 466]) {
         panel.style.width = `${width}px`;
         const provider = box("services");
-        const read = box("translate");
+        const read = box("image-mode");
         const from = box("langfrom");
         const to = box("langto");
         const first = pageControl.getBoundingClientRect();
@@ -1156,6 +1190,12 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       panel.style.width = "260px";
       await Zotero.Promise.delay(100);
       const bounds = toolbar.getBoundingClientRect();
+      assert.equal(
+        panel
+          .querySelector(`#${config.addonRef}-image-mode`)!
+          .getAttribute("aria-pressed"),
+        "false",
+      );
       for (const control of Array.from(
         toolbar.querySelectorAll("button, input"),
       ) as HTMLElement[]) {
@@ -1223,7 +1263,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     application.pdfViewer!.currentPageNumber = 16;
     const before = requests.length;
     enable(true);
-    await until(() => status.textContent === "Page 16 · googleapi · saved");
+    await until(
+      () => status.textContent === "Page 16/16 · Google(API) · saved",
+    );
     const chunks = requests.slice(before);
     assert.isAbove(chunks.length, 1);
     assert.isTrue(chunks.every((chunk) => chunk.length <= 1201));
@@ -1278,7 +1320,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     assert.equal(actions[1].id, `${config.addonRef}-show-original`);
     assert.equal(actions[2].id, `${config.addonRef}-translate-all`);
     assert.equal(actions[3].id, `${config.addonRef}-retranslate-page`);
-    await until(() => status.textContent!.includes("saved, cached"));
+    await until(() => status.textContent!.includes("saved copy"));
     assert.equal(
       requests.length,
       beforeReopen,
@@ -1359,8 +1401,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       emptyResponse = false;
     }
     const afterEmpty = requests.length;
-    translate();
-    await until(() => status.textContent!.includes("saved, cached"));
+    await autoRestore();
     assert.equal(result.value, "번역 결과");
     assert.equal(requests.length, afterEmpty);
     beforeReopen = afterEmpty;
@@ -1394,6 +1435,8 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       schema: number;
       source: { blocks: { text: string }[] };
       result: unknown[];
+      info?: unknown;
+      checksum: string;
     };
     assert.notInclude(
       await IOUtils.readUTF8(written),
@@ -1401,6 +1444,20 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     );
     assert.equal(stored.schema, 1);
     assert.equal(stored.source.blocks[0].text, "First page text");
+    const beforeLegacy = requests.length;
+    delete stored.info;
+    stored.checksum = await pageChecksum(stored);
+    await IOUtils.writeJSON(written, stored);
+    await autoRestore();
+    assert.include(
+      body.querySelector(".page-history")!.textContent!,
+      "not recorded",
+    );
+    assert.equal(
+      requests.length,
+      beforeLegacy,
+      "Pre-metadata files must not incur new requests",
+    );
     await IOUtils.writeUTF8(written, "{broken");
     const beforeRepair = requests.length;
     reread();
@@ -1421,7 +1478,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     await until(
       () =>
         status.textContent!.includes("Page 1") &&
-        status.textContent!.includes("cached"),
+        status.textContent!.includes("saved copy"),
     );
     slow = true;
     (actions[2] as HTMLButtonElement).click();
@@ -1544,7 +1601,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     await until(
       () =>
         status.textContent!.includes("· saved") &&
-        !status.textContent!.includes("cached"),
+        !status.textContent!.includes("saved copy"),
     );
     assert.equal(
       requests.length,
@@ -1633,7 +1690,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
 
       manual.click();
       await until(() =>
-        standaloneStatus.textContent!.includes("Page 2 · googleapi · saved"),
+        standaloneStatus.textContent!.includes(
+          "Page 2/16 · Google(API) · saved",
+        ),
       );
       assert.deepEqual(
         requests.slice(before),
@@ -1897,10 +1956,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         );
         if (!visitedPages.has(number))
           fixturePanel
-            .querySelector(`#${config.addonRef}-translate`)!
-            .dispatchEvent(
-              new (Zotero.getMainWindow() as any).Event("command"),
-            );
+            .querySelector<HTMLButtonElement>(
+              `#${config.addonRef}-retranslate-page`,
+            )!
+            .click();
         await until(
           () =>
             fixtureStatus.textContent!.includes(`Page ${number}`) &&
@@ -2537,8 +2596,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       );
       inlineFailure = "invisible";
       fixturePanel
-        .querySelector(`#${config.addonRef}-translate`)!
-        .dispatchEvent(new (Zotero.getMainWindow() as any).Event("command"));
+        .querySelector<HTMLButtonElement>(
+          `#${config.addonRef}-retranslate-page`,
+        )!
+        .click();
       await until(() =>
         /empty translation|inline equation marker|· saved/.test(
           fixtureStatus.textContent!,
@@ -3169,7 +3230,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       await until(() =>
         matchPanel
           .querySelector('[role="status"]')!
-          .textContent!.includes("saved, cached"),
+          .textContent!.includes("saved copy"),
       );
       assert.equal(switchControl.getAttribute("aria-checked"), "true");
       assert.include(source.value, readingFixture.title);
@@ -3344,7 +3405,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
             .textContent!.includes("Page 3") &&
           matchPanel
             .querySelector("[role=status]")!
-            .textContent!.includes("cached"),
+            .textContent!.includes("saved copy"),
       );
       assert.include(
         (matchPanel.querySelector(".page-source") as any).value,
@@ -3424,7 +3485,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         await until(
           () =>
             reopenedStatus.textContent!.includes(`Page ${number}`) &&
-            reopenedStatus.textContent!.includes("saved, cached"),
+            reopenedStatus.textContent!.includes("saved copy"),
         );
         assert.equal(
           reopenedSource.querySelector('.reading-body[data-pages="1,2"]')!
@@ -3462,7 +3523,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       await until(
         () =>
           reopenedStatus.textContent!.includes("Page 29") &&
-          reopenedStatus.textContent!.includes("saved, cached"),
+          reopenedStatus.textContent!.includes("saved copy"),
       );
       const reopenedResult = reopened.querySelector(
         ".page-result",
@@ -3491,11 +3552,12 @@ describe("PDF page reader with stubbed provider HTTP", function () {
           await until(
             () =>
               reopenedStatus.textContent!.includes("Page 1") &&
-              reopenedStatus.textContent!.includes("saved, cached"),
+              reopenedStatus.textContent!.includes("saved copy"),
           );
           const record = JSON.parse(originalInlineRecord) as {
             source: { blocks: ReadingBlock[] };
             result: ReadingBlock[];
+            info?: unknown;
             checksum: string;
           };
           const block = record.result.find(
@@ -3509,23 +3571,14 @@ describe("PDF page reader with stubbed provider HTTP", function () {
             block.inlineMath![0].page = 1000000;
             block.inlineMath![0].media!.page = 1000000;
           }
-          const bytes = new TextEncoder().encode(
-            JSON.stringify({ source: record.source, result: record.result }),
-          );
-          const digest = await Zotero.getMainWindow().crypto.subtle.digest(
-            "SHA-256",
-            bytes,
-          );
-          record.checksum = Array.from(new Uint8Array(digest), (value) =>
-            value.toString(16).padStart(2, "0"),
-          ).join("");
+          record.checksum = await pageChecksum(record);
           await IOUtils.writeJSON(inlinePath, record);
           reopenedApp.pdfViewer!.currentPageNumber = 29;
           await until(
             () =>
               reopenedStatus.textContent!.includes("Page 29") &&
               (reopenedStatus.textContent!.includes("saved cache invalid") ||
-                reopenedStatus.textContent!.includes("saved, cached")),
+                reopenedStatus.textContent!.includes("saved copy")),
           );
           assert.include(
             reopenedStatus.textContent!,
@@ -3552,6 +3605,349 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         await IOUtils.remove(fixturePath, { ignoreAbsent: true });
         Zotero.getMainWindow().Zotero_Tabs.select(reader.tabID);
       }
+    }
+  });
+
+  it("shows the recorded model and live limits, and sends a page image only on confirmation", async function () {
+    enable(false);
+    const win = Zotero.getMainWindow();
+    const provider = (Zotero as any)[
+      config.addonInstance
+    ].data.translate.services.getServiceById("codex") as TranslateService;
+    const original = provider.translate;
+    const extractor = (Zotero as any)[
+      config.addonInstance
+    ].data.translate.services.getServiceById("gemini") as TranslateService;
+    const originalExtract = extractor.translate;
+    const imagePrefs = [
+      "imageService",
+      "imageModel.gemini",
+      "imageEffort.gemini",
+      "usePageImages",
+    ].map((key) => [key, getPref(key)] as const);
+    const confirm = win.confirm;
+    const previousTitle = getPref("usePaperTitle");
+    const previousRevision = getPref("codex.accountRevision");
+    const paper = new Zotero.Item("journalArticle");
+    const title = "Long-term memory for streaming video";
+    paper.setField("title", title);
+    await paper.saveTx();
+    let fixture: _ZoteroTypes.ReaderInstance<"pdf"> | undefined;
+    const calls: { raw: string; image: boolean; title?: string }[] = [];
+    let accepted = false;
+    let prompt = "";
+    let imageText =
+      "[BOX 90 100 780 185] A scanned paragraph.\n\n[BOX 250 350 750 410] $$x = y$$";
+    const imagePath = PathUtils.join(
+      PathUtils.tempDir,
+      `image-reader-${Date.now()}.pdf`,
+    );
+    const consent: string[] = [];
+    try {
+      setPref("usePageImages", false);
+      setPref("imageService", "gemini");
+      setPref("imageModel.gemini", "vision-test");
+      setPref("imageEffort.gemini", "low");
+      extractor.translate = (data) => {
+        calls.push({
+          raw: data.raw,
+          image: !!data.pageImage?.startsWith("data:image/jpeg;base64,/9j/"),
+          title: data.paperTitle,
+        });
+        data.providerInfo = {
+          model: data.imageModel!,
+          effort: data.imageEffort,
+        };
+        data.result =
+          data.id === "page-6"
+            ? "[BOX 90 80 440 110] the sixth page."
+            : imageText;
+      };
+      provider.translate = (data) => {
+        calls.push({
+          raw: data.raw,
+          image: !!data.pageImage?.startsWith("data:image/jpeg;base64,/9j/"),
+          title: data.paperTitle,
+        });
+        data.providerInfo = {
+          model: "luna-test",
+          modelName: "Luna",
+          effort: "medium",
+          usage: {
+            primary: { usedPercent: 18, windowMinutes: 300 },
+            secondary: { usedPercent: 36, windowMinutes: 10080 },
+          },
+        };
+        data.result = "문단 번역";
+      };
+      win.confirm = (message) => {
+        prompt = String(message);
+        consent.push(prompt);
+        return accepted;
+      };
+      setPref("translateSource", "codex");
+      setPref("usePaperTitle", true);
+      await IOUtils.writeUTF8(imagePath, makePDF(true));
+      const attachment = await Zotero.Attachments.importFromFile({
+        file: imagePath,
+        parentItemID: paper.id,
+      });
+      fixture = (await Zotero.Reader.open(
+        attachment.id,
+      )) as _ZoteroTypes.ReaderInstance<"pdf">;
+      await fixture._initPromise;
+      await fixture._internalReader._primaryView.initializedPromise;
+      const getPanel = () =>
+        (
+          Array.from(
+            win.document.querySelectorAll("item-details"),
+          ) as HTMLElement[]
+        )
+          .find((element) => (element as any).tabID === fixture!.tabID)
+          ?.querySelector<HTMLElement>(`${elementPrefix}-panel`);
+      await until(() => !!getPanel()?.querySelector(".page-details"));
+      const panel = getPanel()!;
+      (
+        win.ZoteroContextPane as _ZoteroTypes.ZoteroContextPane & {
+          collapsed: boolean;
+        }
+      ).collapsed = false;
+      const section = panel.closest<HTMLElement>("item-pane-custom-section")!;
+      (
+        section.querySelector("collapsible-section") as HTMLElement & {
+          open: boolean;
+        }
+      ).open = true;
+      await (
+        section.closest("item-details") as HTMLElement & {
+          scrollToPane(id: string): Promise<void>;
+        }
+      ).scrollToPane(section.dataset.pane!);
+      const details = panel.querySelector<HTMLDetailsElement>(".page-details")!;
+      const summary = details.querySelector("summary")!;
+      const history = details.querySelector(".page-history")!;
+      const usage = details.querySelector(".page-usage")!;
+      const action = panel.querySelector<HTMLButtonElement>(
+        `#${config.addonRef}-image-mode`,
+      )!;
+      const refresh = panel.querySelector<HTMLButtonElement>(
+        `#${config.addonRef}-retranslate-page`,
+      )!;
+      const result = panel.querySelector(".page-result") as HTMLElement & {
+        value: string;
+      };
+      await until(
+        () =>
+          details.clientWidth > 100 &&
+          summary.textContent!.includes("not been translated"),
+        "Open the unsaved PDF in a visible panel",
+      );
+      refresh.click();
+      await until(
+        () => summary.textContent!.includes("· saved"),
+        "Save the local text translation",
+      );
+      assert.deepEqual(calls, [
+        { raw: "First page text", image: false, title },
+      ]);
+      assert.include(
+        summary.textContent!,
+        "Page 1/16 · OpenAI Auth · Luna · medium · saved",
+      );
+      assert.include(usage.textContent!, "5h 82% · 7d 64% left");
+      summary.click();
+      await until(
+        () => details.open && action.getBoundingClientRect().width > 0,
+        "Expose the image action",
+      );
+      assert.include(history.textContent!, "Paper title included");
+      assert.include(history.textContent!, "Model ID: luna-test");
+      assert.isAtMost(details.scrollWidth, details.clientWidth + 1);
+      action.click();
+      assert.include(prompt, "Gemini");
+      assert.include(prompt, "Auto and Translate all");
+      assert.equal(action.getAttribute("aria-pressed"), "false");
+      assert.lengthOf(calls, 1);
+      assert.isFalse(action.disabled);
+      fixture._internalReader._primaryView._iframeWindow!.PDFViewerApplication.pdfViewer!.currentPageNumber = 3;
+      await until(() =>
+        summary.textContent!.includes("Page 3 has not been translated"),
+      );
+      accepted = true;
+      setPref("usePaperTitle", false);
+      action.click();
+      assert.equal(action.getAttribute("aria-pressed"), "true");
+      assert.lengthOf(
+        calls,
+        1,
+        "Switching image mode alone does not request translation",
+      );
+      refresh.click();
+      await until(
+        () => summary.textContent!.includes("· saved"),
+        "Finish image translation",
+      );
+      assert.include(
+        history.textContent!,
+        "AI page image: Gemini · vision-test · low",
+        summary.textContent!,
+      );
+      assert.deepEqual(
+        calls.slice(1).map(({ image, title }) => [image, title]),
+        [
+          [true, undefined],
+          [false, undefined],
+        ],
+      );
+      assert.equal(calls[2].raw, "A scanned paragraph.");
+      assert.include(result.value, "$$x = y$$");
+      action.click();
+      assert.equal(action.getAttribute("aria-pressed"), "false");
+      refresh.click();
+      await until(() => summary.textContent!.includes("no extractable text"));
+      assert.include(
+        result.value,
+        "문단 번역",
+        "A local read with no text must retain the image translation",
+      );
+      panel.querySelector<HTMLButtonElement>('[role="switch"]')!.click();
+      await until(
+        () => summary.textContent!.includes("saved copy"),
+        "Auto reuses the image translation",
+      );
+      assert.lengthOf(calls, 3, "Auto reuses the successful image translation");
+      assert.include(summary.textContent!, "Luna · medium");
+      assert.include(history.textContent!, "No title context");
+      panel.querySelector<HTMLButtonElement>('[role="switch"]')!.click();
+      const pdf = fixture._internalReader._primaryView._iframeWindow!;
+      const viewer = pdf.PDFViewerApplication.pdfViewer!;
+      const pdfDoc = pdf.document;
+      const scan = pdfDoc.querySelector<HTMLElement>(
+        '.page[data-page-number="3"]',
+      )!;
+      const bounds = scan.getBoundingClientRect();
+      for (const [type, x] of [
+        ["pointerdown", 0.2],
+        ["pointerup", 0.65],
+      ] as const)
+        scan.dispatchEvent(
+          new (pdf as any).PointerEvent(
+            type,
+            Components.utils.cloneInto(
+              {
+                bubbles: true,
+                button: 0,
+                pointerId: 1,
+                pointerType: "mouse",
+                clientX: bounds.left + bounds.width * x,
+                clientY: bounds.top + bounds.height * 0.14,
+              },
+              pdf,
+            ),
+          ),
+        );
+      await until(
+        () => !!result.querySelector(".reading-body.reading-match"),
+        "Drag across a stored scan's OCR box",
+      );
+      assert.isNull(result.querySelector(".reading-equation.reading-match"));
+      assert.notInclude(result.value, "[BOX");
+      action.click();
+      viewer.currentPageNumber = 2;
+      await until(() =>
+        summary.textContent!.includes("Page 2 has not been translated"),
+      );
+      imageText = "second page text.";
+      refresh.click();
+      await until(() => summary.textContent!.includes("· saved"));
+      assert.equal(
+        calls.at(-1)!.raw,
+        "First page text second page text.",
+        "Image translation must complete the paragraph from the preceding PDF page",
+      );
+      assert.lengthOf(calls, 5, "Local neighbors need no image requests");
+      const continued = result.querySelector<HTMLElement>(
+        'p[data-pages="1,2"]',
+      )!;
+      assert.exists(continued);
+      const line = () =>
+        (
+          Array.from(
+            pdfDoc.querySelectorAll(
+              '.page[data-page-number="2"] .textLayer span',
+            ),
+          ) as HTMLElement[]
+        ).find((span) => span.textContent?.includes("Second page text"));
+      await until(() => !!line());
+      const selection = pdfDoc.getSelection()!;
+      const range = pdfDoc.createRange();
+      range.selectNodeContents(line()!);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      await until(
+        () => continued.classList.contains("reading-match"),
+        "Select the matching image translation",
+      );
+      selection.removeAllRanges();
+      continued
+        .querySelector<HTMLButtonElement>(".reading-source-link")!
+        .click();
+      await until(
+        () =>
+          viewer.currentPageNumber === 1 &&
+          !!pdfDoc.querySelector("[data-personal-source-match] > div"),
+        "Jump to previous page from image translation",
+      );
+      assert.lengthOf(
+        calls,
+        5,
+        "Matching and source navigation never call a provider",
+      );
+      viewer.currentPageNumber = 5;
+      await until(() =>
+        summary.textContent!.includes("Page 5 has not been translated"),
+      );
+      imageText = "[BOX 100 850 450 910] These results extend to";
+      accepted = false;
+      refresh.click();
+      await until(() => summary.textContent!.includes("· saved"));
+      assert.include(consent.at(-1)!, "adjacent page images");
+      assert.lengthOf(
+        calls,
+        7,
+        "Declining leaves the neighboring scan private",
+      );
+      assert.equal(calls.at(-1)?.raw, "These results extend to");
+      action.click();
+      accepted = true;
+      action.click();
+      refresh.click();
+      await until(() => summary.textContent!.includes("· saved"));
+      assert.lengthOf(
+        calls,
+        10,
+        "One extra image suffices for a missing boundary",
+      );
+      assert.equal(
+        calls.at(-1)?.raw,
+        "These results extend to the sixth page.",
+      );
+      assert.exists(result.querySelector('p[data-pages="5,6"]'));
+      setPref("codex.accountRevision", Zotero.Utilities.randomString());
+      await until(() => !usage.textContent);
+    } finally {
+      setPref("autoTranslatePage", false);
+      setPref("translateSource", "googleapi");
+      setPref("usePaperTitle", previousTitle);
+      setPref("codex.accountRevision", previousRevision);
+      for (const [key, value] of imagePrefs) setPref(key, value);
+      win.confirm = confirm;
+      extractor.translate = originalExtract;
+      provider.translate = original;
+      if (fixture) (fixture as unknown as _ZoteroTypes.ReaderTab).close();
+      await paper.eraseTx();
+      await IOUtils.remove(imagePath, { ignoreAbsent: true });
+      win.Zotero_Tabs.select(reader.tabID);
     }
   });
 

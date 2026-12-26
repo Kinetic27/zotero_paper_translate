@@ -6,7 +6,7 @@ import {
   stripThinkingTags,
 } from "../../utils";
 import { TranslateService } from "./base";
-import type { TranslateTask } from "../../utils/task";
+import { pageImageBase64, TRANSCRIPTION_INSTRUCTIONS } from "../visionPage";
 
 const INVALID_KEY_INFO =
   "The API key contains characters that cannot be sent in an HTTP header.";
@@ -15,15 +15,6 @@ function isHeaderSafeSecret(secret: string): boolean {
   // Any provider key is accepted as long as it can be sent verbatim in an
   // HTTP header: printable ASCII with no whitespace or control characters.
   return secret.length > 0 && !/[^\x21-\x7e]/.test(secret);
-}
-
-function transformContent(
-  langFrom: string,
-  langTo: string,
-  sourceText: string,
-  data: Required<TranslateTask>,
-) {
-  return buildPromptParts("claude.prompt", langFrom, langTo, sourceText, data);
 }
 
 function checkClaudeError(payload: any) {
@@ -205,7 +196,10 @@ const translate = <TranslateService["translate"]>async function (data) {
     getPref("claude.endPoint") as string,
     "anthropic",
   );
-  const model = getPref("claude.model") as string;
+  const image =
+    data.pageImage === undefined ? undefined : pageImageBase64(data.pageImage);
+  const model =
+    (image && data.imageModel?.trim()) || (getPref("claude.model") as string);
   if (!apiURL) {
     throw "The Claude API base URL is not set.";
   }
@@ -215,7 +209,9 @@ const translate = <TranslateService["translate"]>async function (data) {
   const temperature = parseFloat(getPref("claude.temperature") as string);
   const stream = getPref("claude.stream") as boolean;
   const maxTokens = parseInt(getPref("claude.maxTokens") as string) || 4000;
-  const thinkingLevel = getPref("claude.thinkingLevel") as string;
+  const thinkingLevel = image
+    ? data.imageEffort?.trim()
+    : (getPref("claude.thinkingLevel") as string);
 
   if (!data.secret) {
     throw "The Claude API key is not set.";
@@ -224,15 +220,28 @@ const translate = <TranslateService["translate"]>async function (data) {
     throw INVALID_KEY_INFO;
   }
 
-  const refreshHandler = addon.api.getTemporaryRefreshHandler({ task: data });
+  const refreshHandler = image
+    ? undefined
+    : addon.api.getTemporaryRefreshHandler({ task: data });
   const previousResult = data.result;
 
-  const { system, user } = transformContent(
-    data.langfrom,
-    data.langto,
-    data.raw,
-    data,
-  );
+  const { system, user } = image
+    ? {
+        system: TRANSCRIPTION_INSTRUCTIONS,
+        user: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/jpeg", data: image },
+          },
+        ],
+      }
+    : buildPromptParts(
+        "claude.prompt",
+        data.langfrom,
+        data.langto,
+        data.raw,
+        data,
+      );
 
   // https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking
   // The API requires max_tokens to be greater than thinking.budget_tokens
@@ -261,11 +270,12 @@ const translate = <TranslateService["translate"]>async function (data) {
         content: user,
       },
     ],
-    temperature: temperature,
+    ...(!image && { temperature }),
     stream: stream,
     max_tokens: effectiveMaxTokens,
     ...(thinking ? { thinking } : {}),
   };
+  data.providerInfo = thinking ? { model, effort: thinkingLevel } : { model };
 
   const headers = {
     "Content-Type": "application/json",
@@ -286,7 +296,7 @@ const translate = <TranslateService["translate"]>async function (data) {
     debug: false,
     requestObserver: (xmlhttp: XMLHttpRequest) => {
       xmlhttp.overrideMimeType("text/plain; charset=utf-8");
-      if (!stream) return;
+      if (!stream || !refreshHandler) return;
 
       let preLength = 0;
       let result = "";
@@ -366,11 +376,12 @@ const translate = <TranslateService["translate"]>async function (data) {
     }
     data.result = result;
     data.status = "success";
-    refreshHandler();
+    refreshHandler?.();
   } catch (error) {
     data.result = previousResult;
     data.status = "fail";
-    refreshHandler();
+    refreshHandler?.();
+    if (image) throw new Error("Claude page image transcription failed.");
     throw error;
   }
 };

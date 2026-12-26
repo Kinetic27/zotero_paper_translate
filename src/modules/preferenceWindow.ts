@@ -10,6 +10,7 @@ import {
 import { getServiceSecret, setServiceSecret } from "../utils/secret";
 import { createServiceSettingsDialog } from "../utils";
 import { services } from "./services";
+import { bindImagePreferences } from "./imagePreferences";
 import {
   getReaderFontSize,
   setReaderFontSize,
@@ -30,16 +31,16 @@ export function registerPrefsWindow() {
 export function registerPrefsScripts(window: Window) {
   addon.data.prefs.window = window;
   const doc = window.document;
-  const auto = doc.getElementById(
-    makeId("autoTranslatePage"),
-  ) as HTMLInputElement;
-  const updateAuto = () => {
-    auto.checked = getPref("autoTranslatePage") === true;
-  };
-  updateAuto();
-  auto.addEventListener("change", () => {
-    setPref("autoTranslatePage", auto.checked);
-  });
+  const observers: symbol[] = [];
+  for (const key of ["autoTranslatePage", "usePaperTitle"] as const) {
+    const input = doc.getElementById(makeId(key)) as HTMLInputElement;
+    const update = () => {
+      input.checked = getPref(key) === true;
+    };
+    update();
+    input.addEventListener("change", () => setPref(key, input.checked));
+    observers.push(registerPrefObserver(key, update));
+  }
 
   const typography = [
     ["fontSize", getReaderFontSize, setReaderFontSize],
@@ -97,7 +98,6 @@ export function registerPrefsScripts(window: Window) {
     doc.getElementById(makeId("sentenceServices-placeholder"))!,
   );
 
-  const languageObservers: symbol[] = [];
   for (const [id, preference] of [
     ["langfrom", "sourceLanguage"],
     ["langto", "targetLanguage"],
@@ -133,7 +133,7 @@ export function registerPrefsScripts(window: Window) {
       doc.getElementById(makeId(`${id}-placeholder`))!,
     );
     const menu = doc.querySelector<XUL.MenuList>(`#${makeId(id)}`)!;
-    languageObservers.push(
+    observers.push(
       registerPrefObserver(preference, () => {
         menu.value = String(getPref(preference));
       }),
@@ -214,15 +214,17 @@ export function registerPrefsScripts(window: Window) {
     }
   };
   updateService();
-  const observers = [
-    ...languageObservers,
+  const releaseImagePreferences = bindImagePreferences(
+    doc.getElementById(makeId("imagePreferences"))!,
+  );
+  observers.push(
     ...typography.map(([id]) => registerPrefObserver(id, updateTypography)),
-    registerPrefObserver("autoTranslatePage", updateAuto),
     registerPrefObserver("translateSource", updateService),
-  ];
+  );
   window.addEventListener(
     "unload",
     () => {
+      releaseImagePreferences();
       for (const observer of observers) unregisterPrefObserver(observer);
     },
     { once: true },

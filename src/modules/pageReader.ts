@@ -8,7 +8,10 @@ import {
 } from "../utils/prefs";
 import type { TranslateTask } from "../utils/task";
 import type Addon from "../addon";
-import { renderReadingMedia } from "./pdfMedia";
+import { renderPageImage, renderReadingMedia } from "./pdfMedia";
+import { transcriptionPage } from "./visionPage";
+import { alignTranscription } from "./visionAlignment";
+import { PageDetails, recordModel } from "./pageDetails";
 import { reconstructStructuredPage } from "./pdfRegions";
 import { completeReadingPage } from "./pdfContinuation";
 import {
@@ -26,12 +29,25 @@ import type { ReadingPane } from "../elements/readingPane";
 import {
   pageStorageContext,
   readSavedPage,
+  type PageInfo,
   type SavedPage,
+  validPageInfo,
   writeSavedPage,
 } from "./pageStorage";
 
 const sessions = new Map<HTMLElement, PageReader>();
-type PageRequest = "auto" | "read" | "refresh";
+const pdfInputs = [
+  "wheel",
+  "keydown",
+  "pointerdown",
+  "pointerup",
+  "pointercancel",
+];
+type PageRequest = "auto" | "refresh";
+function imageService() {
+  const id = String(getPref("imageService"));
+  return ["codex", "chatgpt", "gemini", "claude"].includes(id) ? id : undefined;
+}
 type PageUpdate = {
   tabID: string;
   page: number;
@@ -41,6 +57,7 @@ type PageUpdate = {
 type SourceJump = { tabID: string; page?: number };
 type PageDraft = {
   identity: string;
+  info: PageInfo;
   source: ReadingPage;
   translated: Map<ReadingBlock, ReadingBlock>;
 };
@@ -101,7 +118,9 @@ class PageReader {
   private cache = new Map<number, SavedPage>();
   // One visible, unfinished page only. Never insert this into either cache.
   private draft?: PageDraft;
-  private pages = new Map<number, ReadingPage>();
+  private pages = new Map<number, { source: ReadingPage; rendered: boolean }>();
+  private imagePages = new Map<number, ReadingPage>();
+  private scanPermission?: boolean;
   private document?: _ZoteroTypes.Reader.PDFDocumentProxy;
   private automatic = getPref("autoTranslatePage") === true;
   private autoObserver: symbol;
@@ -111,6 +130,10 @@ class PageReader {
   private pendingPage?: PageRequest;
   private toggle: HTMLButtonElement;
   private status: HTMLElement;
+  private details: PageDetails;
+  private image: HTMLButtonElement;
+  private imageObservers: symbol[];
+  private accountObserver: symbol;
   private progress: HTMLProgressElement;
   private source: ReadingPane;
   private result: ReadingPane;
@@ -124,6 +147,8 @@ class PageReader {
   private navigationExpiry?: number;
   private lastPage?: number;
   private pointerStart?: [number, number];
+  private imageReading = false;
+  private scanDrag?: { id: number; page: HTMLElement; x: number; y: number };
   private sourceMatch: TextOrigin[] = [];
   private sourceMatchEpoch = 0;
   private clearSourceMatch = () => {
@@ -232,6 +257,27 @@ class PageReader {
     });
     this.toggle = body.querySelector('[role="switch"]')!;
     this.status = body.querySelector('[role="status"]')!;
+    this.details = new PageDetails(body, this.instance.data.translate.services);
+    this.image = this.control("image-mode") as HTMLButtonElement;
+    this.listen(this.image, "click", () => this.toggleImages());
+    this.imageObservers = [
+      registerPrefObserver("usePageImages", () => {
+        this.scanPermission = undefined;
+        this.imagePages.clear();
+        this.showSwitch();
+        if (this.pendingPage || this.bulk) {
+          this.endBatch();
+          this.advanceGeneration();
+          this.showPageStatus(
+            "Image setting changed. Click Translate to start with this setting.",
+          );
+        }
+      }),
+      registerPrefObserver("imageService", () => this.showSwitch()),
+    ];
+    this.accountObserver = registerPrefObserver("codex.accountRevision", () =>
+      this.details.showUsage(false),
+    );
     this.progress = body.querySelector(".page-progress")!;
     this.source = body.querySelector(".page-source")!;
     this.result = body.querySelector(".page-result")!;
@@ -274,6 +320,7 @@ class PageReader {
     );
     this.visibilityObserver.observe(body);
     this.listen(this.control("retranslate-page"), "click", () => {
+      if (this.contextReader !== this.getReader()) this.updateContext();
       if (this.bulk) return;
       void this.bindAndRead("refresh");
     });
@@ -314,11 +361,6 @@ class PageReader {
         return;
       void this.navigateBlock(event.target as Element);
     }) as EventListener);
-    this.listen(this.control("translate"), "command", () => {
-      this.updateContext();
-      if (this.bulk) return;
-      void this.bindAndRead("read");
-    });
     for (const [id, pref] of [
       ["services", "translateSource"],
       ["langfrom", "sourceLanguage"],
@@ -335,6 +377,18 @@ class PageReader {
       setPref("targetLanguage", from);
       this.refreshSettings();
     });
+    const copy = this.control("copy-menu") as HTMLButtonElement;
+    const popup = this.control("copy-options") as XULMenuPopupElement;
+    this.listen(copy, "click", () => {
+      if (!copy.disabled && popup.state === "closed")
+        popup.openPopup(copy, "before_end", 0, 0, false, false);
+    });
+    this.listen(popup, "popupshown", () =>
+      copy.setAttribute("aria-expanded", "true"),
+    );
+    this.listen(popup, "popuphidden", () =>
+      copy.setAttribute("aria-expanded", "false"),
+    );
     for (const mode of ["raw", "result", "both"]) {
       this.listen(this.control(`copy-${mode}`), "command", () => {
         const text =
@@ -362,9 +416,13 @@ class PageReader {
     this.listeners.push({ element, type, listener });
   }
   private showSwitch() {
+    const images = getPref("usePageImages") === true;
+    const provider = imageService();
+    this.image.setAttribute("aria-pressed", String(images));
+    this.image.title = `Image extraction: ${images ? "ON" : "OFF"} · ${provider ? this.details.label(provider) : "Choose a service"}\nSet the image service, model and reasoning effort in Reading. Saved translations stay in use until you retranslate.`;
     this.toggle.setAttribute("aria-checked", String(this.automatic));
     this.toggle.title = this.automatic
-      ? "Automatic page translation: ON. Unsaved text is sent to the selected service. Charges may apply."
+      ? `Automatic page translation: ON. Unsaved ${images ? "images and text are sent to their selected services" : "text is sent to the selected service"}. Charges may apply.`
       : "Automatic page translation: OFF";
   }
   private displayDraft(draft: PageDraft) {
@@ -381,6 +439,8 @@ class PageReader {
     draft?: PageDraft,
   ) {
     this.draft = draft;
+    this.scanDrag = undefined;
+    this.imageReading = !!draft?.info.image;
     const missing =
       draft &&
       new Set(
@@ -392,6 +452,9 @@ class PageReader {
     this.result.setBlocks(result, missing);
     // XULElementBase can remove controls before invoking destroy().
     if (this.destroyed) return;
+    if (draft) this.details.show(draft.info.service, draft.info, "partial");
+    else if (!source.length)
+      this.details.show(String(getPref("translateSource")));
     const refresh = this.control("retranslate-page") as HTMLButtonElement;
     refresh.textContent = draft
       ? "Retry"
@@ -402,22 +465,47 @@ class PageReader {
       ? "Retry unfinished paragraphs on this page"
       : "Request a new translation; replace the saved result only on success";
     refresh.setAttribute("aria-label", `${refresh.textContent} current page`);
+    (this.control("copy-menu") as HTMLButtonElement).disabled =
+      !source.length && !result.length;
     (this.control("copy-raw") as XUL.Button).disabled = !source.length;
     (this.control("copy-result") as XUL.Button).disabled =
       !result.length || !!draft;
     (this.control("copy-both") as XUL.Button).disabled =
       !source.length || !result.length || !!draft;
   }
-  private displaySaved(page: number, record: SavedPage) {
+  private displaySaved(
+    page: number,
+    record: SavedPage,
+    cached = true,
+    recomputed = false,
+  ) {
     this.display(record.source.blocks, record.result);
+    this.imageReading = !!record.info?.image;
+    const service = String(getPref("translateSource"));
+    const spans = [
+      ...new Set(
+        record.source.blocks.flatMap((block) =>
+          block.origins.map((origin) => origin.page),
+        ),
+      ),
+    ];
+    this.details.show(service, record.info, cached ? "cached" : "saved", spans);
+    const empty = "no extractable text · enable Image and click Translate";
     this.showPageStatus(
-      `Page ${page} · ${getPref("translateSource")} (saved, cached)${record.source.blocks.length ? "" : " · no extractable text (OCR is not supported)"}`,
+      [
+        `Page ${page}/${this.application!.pdfDocument!.numPages}`,
+        this.details.label(service, record.info),
+        cached ? "saved copy" : "saved",
+        !record.source.blocks.length && empty,
+        recomputed && "invalid saved cache recomputed",
+      ]
+        .filter(Boolean)
+        .join(" · "),
     );
   }
   private updateButtons(available: boolean) {
     this.toggle.disabled = !available;
-    (this.control("translate") as XUL.Button).disabled =
-      !available || this.bulk;
+    this.image.disabled = !available || this.bulk;
     (this.control("retranslate-page") as HTMLButtonElement).disabled =
       !available || this.bulk;
     const all = this.control("translate-all") as HTMLButtonElement;
@@ -523,6 +611,8 @@ class PageReader {
         configuration,
       );
       const saved = await readSavedPage(storage, page);
+      if (saved.record)
+        await this.restoreImagePositions(document, saved.record);
       if (
         this.destroyed ||
         viewEpoch !== this.savedViewEpoch ||
@@ -534,7 +624,7 @@ class PageReader {
         return;
       if (configuration !== this.configuration(document)) {
         this.showPageStatus(
-          "Translation settings changed. Use Read page to load the new settings.",
+          "Translation settings changed. Click Translate to use the new settings.",
         );
         return;
       }
@@ -564,7 +654,78 @@ class PageReader {
   private onUnload = () => this.destroy();
   private onReaderUnload = () => this.stop();
   private onPDFInput = (event: Event) => {
+    const start = this.scanDrag;
+    this.scanDrag = undefined;
+    if (event.type === "pointerup") {
+      const up = event as PointerEvent;
+      if (
+        !start ||
+        start.id !== up.pointerId ||
+        !this.reader ||
+        !start.page.isConnected ||
+        this.selectionDocument?.getSelection()?.isCollapsed === false
+      )
+        return;
+      const box = start.page.getBoundingClientRect();
+      const x = up.clientX - box.left,
+        y = up.clientY - box.top;
+      if (
+        x < 0 ||
+        y < 0 ||
+        x > box.width ||
+        y > box.height ||
+        Math.hypot(x - start.x, y - start.y) < 5
+      )
+        return;
+      const pageIndex = Number(start.page.dataset.pageNumber) - 1;
+      const view = Components.utils.waiveXrays(
+        this.application!.pdfViewer!.getPageView(pageIndex),
+      );
+      if (!view?.viewport) return;
+      const a = view.viewport.convertToPdfPoint(start.x, start.y);
+      const b = view.viewport.convertToPdfPoint(x, y);
+      const pad = Math.max(
+        1,
+        Math.abs(view.viewport.convertToPdfPoint(x, y + 2)[1] - b[1]),
+      );
+      if (this.selectionTimer !== undefined)
+        this.win.clearTimeout(this.selectionTimer);
+      this.matchSelection(this.reader, {
+        pageIndex,
+        rects: [
+          [
+            Math.min(a[0], b[0]) - pad,
+            Math.min(a[1], b[1]) - pad,
+            Math.max(a[0], b[0]) + pad,
+            Math.max(a[1], b[1]) + pad,
+          ],
+        ],
+      });
+      return;
+    }
     this.navigationPage = undefined;
+    if (event.type === "pointerdown" && this.imageReading) {
+      const down = event as PointerEvent;
+      const page = (down.target as Element)?.closest?.<HTMLElement>(
+        ".page[data-page-number]",
+      );
+      // Scans have no selection range. Observe a drag without capturing it
+      // or preventing Zotero's own selection, scrolling or annotation tools.
+      if (
+        down.button === 0 &&
+        down.pointerType !== "touch" &&
+        page &&
+        !page.querySelector(".textLayer")?.textContent?.trim()
+      ) {
+        const box = page.getBoundingClientRect();
+        this.scanDrag = {
+          id: down.pointerId,
+          page,
+          x: down.clientX - box.left,
+          y: down.clientY - box.top,
+        };
+      }
+    }
     if (
       event.type === "pointerdown" ||
       (event as KeyboardEvent).key === "Escape"
@@ -794,7 +955,7 @@ class PageReader {
       void this.restoreSaved();
     } else this.schedule(mode === "follow" ? "auto" : mode);
   }
-  private async bindAndRead(mode: "follow" | "read" | "refresh" | "batch") {
+  private async bindAndRead(mode: "follow" | "refresh" | "batch") {
     if (this.destroyed) return;
     if (this.application) {
       this.requestPage(mode);
@@ -832,7 +993,7 @@ class PageReader {
           `${config.addonRef}-clear-source-match`,
           this.clearSourceMatch,
         );
-        for (const type of ["wheel", "keydown", "pointerdown"])
+        for (const type of pdfInputs)
           this.selectionDocument?.removeEventListener(
             type,
             this.onPDFInput,
@@ -848,7 +1009,7 @@ class PageReader {
           `${config.addonRef}-clear-source-match`,
           this.clearSourceMatch,
         );
-        for (const type of ["wheel", "keydown", "pointerdown"])
+        for (const type of pdfInputs)
           doc.addEventListener(type, this.onPDFInput, true);
         doc.defaultView?.addEventListener("unload", this.onReaderUnload);
       }
@@ -870,6 +1031,26 @@ class PageReader {
       (!this.section || this.section.hasAttribute("open")) &&
       this.reader?.tabID === Zotero.getMainWindow().Zotero_Tabs.selectedID
     );
+  }
+  private toggleImages() {
+    if (this.destroyed || this.bulk) return;
+    if (getPref("usePageImages")) {
+      setPref("usePageImages", false);
+      return;
+    }
+    const provider = imageService();
+    if (!provider) {
+      this.showPageStatus("Choose an image service in Reading settings.");
+      return;
+    }
+    if (
+      this.win.confirm(
+        `Use ${this.details.label(provider)} to read page images?\n\nNew translations, including Auto and Translate all, will send page images to this service and extracted text to the translation service. This applies to all PDFs until turned off, including after restart. Charges may apply.\n\nSaved pages are reused. Click Retranslate to replace one. Scanned page positions are approximate. Equations and tables are transcribed as text.`,
+      ) &&
+      !this.destroyed &&
+      provider === imageService()
+    )
+      setPref("usePageImages", true);
   }
   private schedule(mode: PageRequest) {
     if (this.destroyed || this.bulk) return;
@@ -904,7 +1085,7 @@ class PageReader {
         return;
       this.status.textContent = "Waiting for page translation queue…";
       this.work = this.work
-        .then(() => this.enqueueRead(generation, undefined, mode === "refresh"))
+        .then(() => this.enqueueRead(generation, undefined, mode))
         .catch((error) => this.taskFailure(generation, error))
         .finally(() => {
           if (generation !== this.generation) return;
@@ -998,9 +1179,9 @@ class PageReader {
       .catch((error) => this.taskFailure(generation, error));
     await this.work;
   }
-  private enqueueRead(generation: number, page?: number, fresh = false) {
+  private enqueueRead(generation: number, page?: number, mode?: PageRequest) {
     return this.instance.enqueuePageWork(() =>
-      this.read(generation, page, fresh),
+      this.read(generation, page, mode),
     );
   }
   private taskFailure(generation: number, error: unknown) {
@@ -1009,13 +1190,113 @@ class PageReader {
     if (!this.destroyed && generation === this.generation)
       this.status.textContent = `Page operation failed: ${String(error)}. Retry Translate.`;
   }
+  // Previously saved image pages have the OCR text but no PDF positions.
+  // Align them locally without modifying their text or invoking a provider.
+  private async restoreImagePositions(
+    document: _ZoteroTypes.Reader.PDFDocumentProxy,
+    record: SavedPage,
+  ) {
+    if (
+      !record.info?.image ||
+      record.source.blocks.some((b) => b.origins.some((o) => o.rects?.length))
+    )
+      return;
+    try {
+      const local = await this.loadPDFPage(document, record.source.page, false);
+      const aligned = alignTranscription(record.source, local);
+      for (const [i, block] of aligned.blocks.entries()) {
+        record.source.blocks[i].origins = block.origins;
+        record.result[i].origins = block.origins;
+      }
+    } catch (error) {
+      // A broken text layer should not prevent reading a saved translation.
+      if (!this.destroyed)
+        Zotero.debug(`PDF source positions unavailable: ${String(error)}`);
+    }
+  }
+  private async loadPDFPage(
+    document: _ZoteroTypes.Reader.PDFDocumentProxy,
+    number: number,
+    media: boolean,
+    signal?: AbortSignal,
+  ): Promise<ReadingPage> {
+    const cached =
+      this.document === document ? this.pages.get(number) : undefined;
+    if (cached && (!media || cached.rendered)) return cached.source;
+    const win = (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)
+      ._internalReader._primaryView._iframeWindow!;
+    signal?.throwIfAborted();
+    const page = Components.utils.waiveXrays(
+      await document.getPage(number),
+    ) as _ZoteroTypes.Reader.PDFPageProxy;
+    signal?.throwIfAborted();
+    let source = cached?.source;
+    if (!source) {
+      const geometry = (await page.getTextContent()) as GeometryContent;
+      signal?.throwIfAborted();
+      // Text transforms use unrotated PDF user space. Work inside the native
+      // crop box for layout, then restore absolute PDF coordinates for jumps.
+      const [left, bottom, right, top] = page.view;
+      const normalized: GeometryContent = {
+        ...geometry,
+        items: geometry.items.map((item) =>
+          "str" in item
+            ? {
+                ...item,
+                str: pdfRunText(item.str),
+                transform: item.transform.map((value, index) =>
+                  index === 4
+                    ? value - left
+                    : index === 5
+                      ? value - bottom
+                      : value,
+                ),
+              }
+            : item,
+        ),
+      };
+      const operators = Components.utils.waiveXrays(
+        await page.getOperatorList(),
+      );
+      signal?.throwIfAborted();
+      source = reconstructStructuredPage(
+        number,
+        normalized,
+        operators,
+        win.pdfjsLib.OPS as unknown as Record<string, number>,
+        right - left,
+        top - bottom,
+      );
+      const absolute = (rect: number[]) => [
+        rect[0] + left,
+        rect[1] + bottom,
+        rect[2] + left,
+        rect[3] + bottom,
+      ];
+      for (const block of source.blocks) {
+        for (const origin of block.origins)
+          origin.rects = origin.rects?.map(absolute);
+        for (const span of block.inlineMath || [])
+          span.rect = absolute(span.rect);
+      }
+    }
+    if (media) source = await renderReadingMedia(source, page, win);
+    signal?.throwIfAborted();
+    if (document === this.document) {
+      this.pages.set(number, { source, rendered: media });
+      if (this.pages.size > 10)
+        this.pages.delete(this.pages.keys().next().value!);
+    }
+    return source;
+  }
   private async read(
     generation: number,
     requestedPage?: number,
-    fresh = false,
+    mode?: PageRequest,
   ) {
     if (this.destroyed || generation !== this.generation) return;
-    const auto = this.pendingPage === "auto";
+    const auto = mode === "auto";
+    const fresh = mode === "refresh";
     if (auto && !this.canAutoRead()) return;
     if (auto && this.instance.data.pageBulkOwner) return this.restoreSaved();
     this.lastReadOK = false;
@@ -1030,6 +1311,8 @@ class PageReader {
     if (document !== this.document) {
       this.document = document;
       this.pages.clear();
+      this.imagePages.clear();
+      this.scanPermission = undefined;
       this.cache.clear();
     }
     const configuration = this.configuration(document);
@@ -1069,6 +1352,7 @@ class PageReader {
       if (storage.identity !== this.storageIdentity) {
         this.storageIdentity = storage.identity;
         this.pages.clear();
+        this.imagePages.clear();
         this.cache.clear();
         if (this.draft && storage.identity !== this.draft.identity)
           this.display([], []);
@@ -1090,6 +1374,8 @@ class PageReader {
           this.cache.set(pageNumber, record);
         }
         if (visible()) {
+          await this.restoreImagePositions(document, record);
+          if (!visible()) return;
           ++this.savedViewEpoch;
           this.displaySaved(pageNumber, record);
         }
@@ -1100,127 +1386,53 @@ class PageReader {
         this.status.textContent = `Page ${pageNumber}: saved cache invalid; recomputing safely.`;
       else if (visible() && !this.bulk)
         this.status.textContent = `Page ${pageNumber}: extracting structured PDF text…`;
-      // A cancelled multi-page extraction can still have siblings in PDF.js.
-      // Only completed pages can be shared with the next generation.
-      const load = async (number: number): Promise<ReadingPage> => {
-        const cachedPage = this.pages.get(number);
-        if (cachedPage) return cachedPage;
-        controller.signal.throwIfAborted();
-        const page = Components.utils.waiveXrays(
-          await document.getPage(number),
-        ) as _ZoteroTypes.Reader.PDFPageProxy;
-        controller.signal.throwIfAborted();
-        const content = await page.getTextContent();
-        controller.signal.throwIfAborted();
-        // Text transforms use unrotated PDF user space. Read the native crop
-        // box directly: passing a chrome-realm options object into PDF.js
-        // getViewport can hide scale through Gecko Xrays and yield NaN.
-        const [left, bottom, right, top] = page.view;
-        const geometry = content as GeometryContent;
-        const normalized: GeometryContent = {
-          ...geometry,
-          items: geometry.items.map((item) =>
-            "str" in item
-              ? {
-                  ...item,
-                  // A PDF font can map visible glyphs to control codes. Turn
-                  // them into separators before layout computes text offsets;
-                  // whitespace-only runs then never become translation tasks.
-                  str: pdfRunText(item.str),
-                  transform: item.transform.map((value, index) =>
-                    index === 4
-                      ? value - left
-                      : index === 5
-                        ? value - bottom
-                        : value,
-                  ),
-                }
-              : item,
-          ),
-        };
-        const operators = Components.utils.waiveXrays(
-          await page.getOperatorList(),
-        );
-        controller.signal.throwIfAborted();
-        const pdfjs = (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)
-          ._internalReader._primaryView._iframeWindow!.pdfjsLib;
-        const structured = reconstructStructuredPage(
-          number,
-          normalized,
-          operators,
-          pdfjs.OPS as unknown as Record<string, number>,
-          right - left,
-          top - bottom,
-        );
-        for (const block of structured.blocks) {
-          for (const origin of block.origins)
-            origin.rects = origin.rects?.map((rect) => [
-              rect[0] + left,
-              rect[1] + bottom,
-              rect[2] + left,
-              rect[3] + bottom,
-            ]);
-          for (const span of block.inlineMath || [])
-            span.rect = [
-              span.rect[0] + left,
-              span.rect[1] + bottom,
-              span.rect[2] + left,
-              span.rect[3] + bottom,
-            ];
-        }
-        const rendered = await renderReadingMedia(
-          structured,
-          page,
-          (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)._internalReader
-            ._primaryView._iframeWindow!,
-        );
-        controller.signal.throwIfAborted();
-        this.pages.set(number, rendered);
-        if (this.pages.size > 10)
-          this.pages.delete(this.pages.keys().next().value!);
-        return rendered;
-      };
       const retry =
         this.draft?.identity === storage.identity &&
         this.draft.source.page === pageNumber
           ? this.draft
           : undefined;
-      const reading =
-        retry?.source ??
-        (await completeReadingPage(pageNumber, document.numPages, load));
-      if (!current()) return;
-      const text = reading.blocks.map((block) => block.text).join("\n\n");
-      if (!text) {
-        await writeSavedPage(storage, pageNumber, {
-          source: reading,
-          result: [],
-        });
-        if (visible()) {
-          this.display(reading.blocks, []);
-          ++this.savedViewEpoch;
-          this.showPageStatus(
-            `Page ${pageNumber}: no extractable text (OCR is not supported).`,
-          );
-        }
-        this.lastReadOK = true;
-        return;
-      }
-      if (text.length > 60000)
-        throw new Error(
-          "This page exceeds the 60,000-character page translation limit.",
-        );
-      if (visible() && !this.bulk)
-        this.status.textContent = `Translating page ${pageNumber} · ${serviceID}…`;
-      const request = async (raw: string) => {
+      const info: PageInfo = retry?.info ?? {
+        service: serviceID,
+        from: langfrom,
+        to: langto,
+        translatedAt: Date.now(),
+      };
+      const vision = !retry && getPref("usePageImages") === true;
+      const extractor = vision ? imageService() : undefined;
+      if (vision && !extractor)
+        throw new Error("Choose an image service in Reading settings.");
+      const title =
+        serviceID === "codex" && getPref("usePaperTitle")
+          ? String(item.parentItem?.getField("title") || "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 400)
+          : "";
+      const translating = () => {
+        if (visible() && !this.bulk)
+          this.status.textContent = `Translating page ${pageNumber}/${document.numPages} · ${this.details.label(serviceID, info)}…`;
+      };
+      const request = async (
+        raw: string,
+        pageImage?: string,
+        number = pageNumber,
+      ) => {
         await Zotero.Promise.delay(100);
         if (!current()) throw new Error("Page read superseded");
+        if (
+          pageImage &&
+          (!extractor ||
+            extractor !== imageService() ||
+            getPref("usePageImages") !== true)
+        )
+          throw new Error("Image settings changed. No page image was sent.");
         const task: TranslateTask = {
-          id: `page-${pageNumber}`,
+          id: `page-${number}`,
           type: "custom",
           raw,
           result: "",
           audio: [],
-          service: serviceID,
+          service: pageImage ? extractor! : serviceID,
           candidateServices: [],
           itemId: this.reader?.itemID,
           langfrom,
@@ -1228,6 +1440,15 @@ class PageReader {
           status: "waiting",
           extraTasks: [],
           signal: controller.signal,
+          ...(pageImage
+            ? {
+                pageImage,
+                imageModel: String(getPref(`imageModel.${extractor}`)).trim(),
+                imageEffort: String(getPref(`imageEffort.${extractor}`)).trim(),
+              }
+            : title && getPref("usePaperTitle")
+              ? { paperTitle: title }
+              : {}),
         };
         // Providers execute in the plugin sandbox, never the custom-element window.
         this.sentRequest = true;
@@ -1238,10 +1459,126 @@ class PageReader {
         });
         if (!current()) throw new Error("Page read superseded");
         if (task.status !== "success") throw new Error(task.result);
+        if (pageImage && number === pageNumber) {
+          info.image = { service: task.service };
+          recordModel(info.image, task.providerInfo);
+        } else if (!pageImage) recordModel(info, task.providerInfo);
+        if (task.paperTitle) info.titleUsed = true;
+        if (task.service === "codex") this.details.showUsage(true);
+        if (task.providerInfo) translating();
         return task.result;
       };
+      const transcribe = async (number: number) => {
+        if (visible() && !this.bulk)
+          this.status.textContent = `Reading page image ${number} · ${this.details.label(extractor!)}…`;
+        const page = Components.utils.waiveXrays(
+          await document.getPage(number),
+        ) as _ZoteroTypes.Reader.PDFPageProxy;
+        if (!current()) throw new Error("Page read superseded");
+        const { image, viewport } = await renderPageImage(
+          page,
+          this.selectionDocument!.defaultView!,
+          controller.signal,
+        );
+        const text = await request("Transcribe this PDF page.", image, number);
+        return transcriptionPage(number, text, viewport);
+      };
+      const remember = (source: ReadingPage) => {
+        // Only raw, unjoined OCR can be used as a neighbor. Reusing a
+        // completed paragraph would append this page's sentences twice.
+        this.imagePages.set(source.page, source);
+        if (this.imagePages.size > 7)
+          this.imagePages.delete(this.imagePages.keys().next().value!);
+        return source;
+      };
+      const load = async (number: number): Promise<ReadingPage> => {
+        if (!extractor)
+          return this.loadPDFPage(document, number, true, controller.signal);
+        let local: ReadingPage;
+        try {
+          local = await this.loadPDFPage(
+            document,
+            number,
+            false,
+            controller.signal,
+          );
+        } catch (error) {
+          if (!current()) throw error;
+          // Broken text layers must not disable reading an otherwise renderable scan.
+          Zotero.debug(
+            `PDF layout unavailable on page ${number}: ${String(error)}`,
+          );
+          local = { page: number, blocks: [] };
+        }
+        if (number !== pageNumber) return local;
+        const raw = await transcribe(number);
+        return remember(alignTranscription(raw, local));
+      };
+      const loadScan = async (number: number) => {
+        const cached = this.imagePages.get(number);
+        if (cached) return cached;
+        const saved = await readSavedPage(storage, number);
+        if (!current()) return;
+        if (
+          saved.record?.info?.image &&
+          !saved.record.source.blocks.some((b) => b.continued)
+        )
+          return remember(saved.record.source);
+        if (this.scanPermission === undefined) {
+          if (
+            this.reader?.tabID !== Zotero.getMainWindow().Zotero_Tabs.selectedID
+          )
+            return;
+          const accepted = this.win.confirm(
+            `Page ${number} has no usable PDF text. Allow ${this.details.label(extractor!)} to read adjacent page images to complete split paragraphs in this PDF?\n\nThis can use additional requests, including during Auto and Translate all. Cancel to keep only available text. This choice lasts until you close this reader or turn Image off.`,
+          );
+          if (!current()) return;
+          this.scanPermission = accepted;
+        }
+        if (!this.scanPermission) return;
+        return remember(await transcribe(number));
+      };
+      const reading =
+        retry?.source ??
+        (await completeReadingPage(
+          pageNumber,
+          document.numPages,
+          load,
+          extractor ? loadScan : undefined,
+        ));
+      if (!current()) return;
+      const text = reading.blocks.map((block) => block.text).join("\n\n");
+      if (!text) {
+        // A scan can have a successful image translation and no PDF text.
+        // An empty local re-read must not replace it with a blank-page marker.
+        if (fresh) {
+          const previous = await readSavedPage(storage, pageNumber);
+          if (!current()) return;
+          if (
+            previous.record?.result.length ||
+            this.cache.get(pageNumber)?.result.length
+          )
+            throw new Error(
+              "The PDF has no extractable text. The saved translation was kept.",
+            );
+        }
+        const empty = { source: reading, result: [] };
+        await writeSavedPage(storage, pageNumber, empty);
+        if (visible()) {
+          ++this.savedViewEpoch;
+          this.displaySaved(pageNumber, empty, false);
+        }
+        this.lastReadOK = true;
+        return;
+      }
+      if (text.length > 60000)
+        throw new Error(
+          "This page exceeds the 60,000-character page translation limit.",
+        );
+      translating();
       const draft = retry ?? {
         identity: storage.identity,
+        info,
         source: reading,
         translated: new Map<ReadingBlock, ReadingBlock>(),
       };
@@ -1289,7 +1626,10 @@ class PageReader {
       const translated = reading.blocks.map(
         (block) => draft.translated.get(block)!,
       );
-      const completed = { source: reading, result: translated };
+      info.translatedAt = Date.now();
+      const completed: SavedPage = { source: reading, result: translated };
+      if (validPageInfo(info) && (this.sentRequest || retry))
+        completed.info = info;
       await writeSavedPage(storage, pageNumber, completed);
       if (!current()) return;
       this.cache.set(pageNumber, completed);
@@ -1298,19 +1638,8 @@ class PageReader {
       this.lastReadOK = true;
       if (visible()) {
         ++this.savedViewEpoch;
-        this.display(reading.blocks, translated);
-        if (this.bulk)
-          this.showPageStatus(`Page ${pageNumber} · ${serviceID} · saved`);
+        this.displaySaved(pageNumber, completed, false, saved.invalid);
       }
-      const spans = [
-        ...new Set(
-          reading.blocks.flatMap((block) =>
-            block.origins.map((origin) => origin.page),
-          ),
-        ),
-      ];
-      if (visible() && !this.bulk)
-        this.status.textContent = `Page ${pageNumber} · ${serviceID}${spans.length > 1 ? ` · includes continuation from pages ${spans.join(", ")}` : ""} · saved${saved.invalid ? " · invalid saved cache recomputed" : ""}`;
     } catch (error) {
       // Promise.all may have rejected before other PDF pages finished.
       controller.abort();
@@ -1340,7 +1669,7 @@ class PageReader {
         configuration !== this.configuration(document)
       )
         this.showPageStatus(
-          "Translation settings changed. Use Read page to load the new settings.",
+          "Translation settings changed. Click Translate to use the new settings.",
         );
     }
   }
@@ -1358,7 +1687,7 @@ class PageReader {
       `${config.addonRef}-clear-source-match`,
       this.clearSourceMatch,
     );
-    for (const type of ["wheel", "keydown", "pointerdown"])
+    for (const type of pdfInputs)
       this.selectionDocument?.removeEventListener(type, this.onPDFInput, true);
     this.selectionDocument?.defaultView?.removeEventListener(
       "unload",
@@ -1378,6 +1707,8 @@ class PageReader {
     this.contextReader = undefined;
     this.cache.clear();
     this.pages.clear();
+    this.imagePages.clear();
+    this.scanPermission = undefined;
     this.document = undefined;
     this.display([], []);
     this.status.textContent = "Off.";
@@ -1386,6 +1717,10 @@ class PageReader {
     if (this.destroyed) return;
     this.destroyed = true;
     unregisterPrefObserver(this.autoObserver);
+    unregisterPrefObserver(this.accountObserver);
+    for (const observer of this.imageObservers)
+      unregisterPrefObserver(observer);
+    this.details.destroy();
     this.visibilityObserver.disconnect();
     delete this.body.dataset.personalReader;
     this.stop();
