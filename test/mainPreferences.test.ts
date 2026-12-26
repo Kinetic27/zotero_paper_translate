@@ -82,6 +82,7 @@ describe("Reader-focused preferences", function () {
       "enablePopup",
       "dictSource",
       "annotationTagContent",
+      "autoTranslatePage",
       "fontSize",
       "lineHeight",
     ];
@@ -100,11 +101,14 @@ describe("Reader-focused preferences", function () {
     };
     try {
       setPref("translateSource", "googleapi");
+      setPref("autoTranslatePage", false);
       setPref("sourceLanguage", "en-US");
       setPref("targetLanguage", "ko-KR");
       setPref(
         "secretObj",
         JSON.stringify({
+          googleapi: "https://api.example.org",
+          google: "https://translate.example.org",
           chatgpt: "synthetic-settings-key",
           claude: "synthetic-other-key",
         }),
@@ -137,6 +141,23 @@ describe("Reader-focused preferences", function () {
         0,
         "Legacy feature options must be removed, not hidden",
       );
+      const auto = doc.getElementById(
+        id("autoTranslatePage"),
+      ) as HTMLInputElement;
+      assert.lengthOf(root.querySelectorAll('input[type="checkbox"]'), 1);
+      assert.isFalse(auto.checked, "Respect a saved opt-out on open");
+      const autoHint = doc.getElementById(
+        auto.getAttribute("aria-describedby")!,
+      )!;
+      await wait(() => !!autoHint.textContent?.trim());
+      auto.click();
+      assert.isTrue(getPref("autoTranslatePage"));
+      auto.click();
+      assert.isFalse(getPref("autoTranslatePage"));
+      setPref("autoTranslatePage", true);
+      await wait(() => auto.checked);
+      setPref("autoTranslatePage", false);
+      await wait(() => !auto.checked);
       for (const name of [
         "wordServices",
         "manageKeys",
@@ -151,38 +172,124 @@ describe("Reader-focused preferences", function () {
           'label[href="https://github.com/windingwind/zotero-pdf-translate"]',
         ),
       );
+      const menu = (name: string) =>
+        doc.querySelector<XUL.MenuList>(`#${id(name)}`)!;
       const select = (name: string, value: string) => {
-        const control = doc.getElementById(id(name))!;
+        const control = menu(name);
         assert.exists(control.querySelector(`menuitem[value="${value}"]`));
-        control.setAttribute("value", value);
+        control.value = value;
         const event = doc.createEvent("Event");
         event.initEvent("command", true, false);
         control.dispatchEvent(event);
       };
-      select("sentenceServices", "chatgpt");
       const secret = doc.getElementById(
         id("sentenceServicesSecret"),
       ) as HTMLInputElement;
-      assert.equal(secret.value, "synthetic-settings-key");
+      const label = root.querySelector<HTMLElement>(
+        `label[control="${secret.id}"]`,
+      )!;
+      const url = doc.getElementById(id("googleURL")) as HTMLInputElement;
+      const urlLabel = root.querySelector<HTMLElement>(
+        `label[control="${url.id}"]`,
+      )!;
+      const urlError = doc.getElementById(
+        url.getAttribute("aria-describedby")!,
+      )!;
+      const blur = doc.createEvent("Event");
+      blur.initEvent("blur", false, false);
       const status = doc.querySelector<XUL.Button>(
         `#${id("sentenceServicesStatus")}`,
       )!;
-      assert.isFalse(status.hidden, "API configuration must remain accessible");
-      secret.value = "updated-settings-key";
-      const blur = doc.createEvent("Event");
-      blur.initEvent("blur", false, false);
+      const hints = doc.getElementById(id("sentenceServicesHint"))!;
+      const checkService = (hint: string, key = "", address?: string) => {
+        const visible = hints.querySelectorAll("span:not([hidden])");
+        assert.lengthOf(visible, 1);
+        assert.isTrue(
+          visible[0]
+            .getAttribute("data-l10n-id")!
+            .endsWith(`pref-service-${hint}`),
+        );
+        assert.equal(secret.hidden, hint !== "apiKey");
+        assert.equal(label.hidden, secret.hidden);
+        assert.equal(secret.value, key);
+        assert.equal(url.hidden, address === undefined);
+        assert.equal(urlLabel.hidden, url.hidden);
+        assert.equal(url.value, address ?? "");
+        assert.isEmpty(urlError.textContent);
+        assert.equal(
+          menu("sentenceServices").selectedItem.value,
+          getPref("translateSource"),
+        );
+        assert.equal(status.hidden, hint === "noKey");
+      };
+      checkService("noKey", "", "https://api.example.org");
+      assert.equal(url.type, "url");
+      for (const invalid of [
+        "https://example.org:99999",
+        "ftp://example.org",
+        "not-a-url",
+      ]) {
+        url.value = invalid;
+        url.dispatchEvent(blur);
+        assert.isNotEmpty(urlError.textContent);
+        assert.equal(
+          JSON.parse(getPref("secretObj") as string).googleapi,
+          "https://api.example.org",
+        );
+      }
+      url.value = "  http://localhost:8080/translate  ";
+      url.dispatchEvent(blur);
+      checkService("noKey", "", "http://localhost:8080/translate");
+      select("sentenceServices", "google");
+      checkService("noKey", "", "https://translate.example.org");
+      url.focus();
+      url.value = "   ";
+      setPref("translateSource", "googleapi");
+      await wait(() => url.value === "http://localhost:8080/translate");
+      checkService("noKey", "", "http://localhost:8080/translate");
+      select("sentenceServices", "google");
+      checkService("noKey", "", "");
+      const alerts: string[] = [];
+      const alert = window!.alert;
+      try {
+        window!.alert = (message?: string) => {
+          alerts.push(String(message));
+        };
+        select("sentenceServices", "gemini");
+      } finally {
+        window!.alert = alert;
+      }
+      checkService("apiKey");
+      assert.isEmpty(alerts, "Missing keys should not trigger a modal alert");
+      select("sentenceServices", "chatgpt");
+      checkService("apiKey", "synthetic-settings-key");
+      assert.equal(secret.type, "password");
+      secret.value = "  updated-settings-key  ";
       secret.dispatchEvent(blur);
+      assert.equal(secret.value, "updated-settings-key");
+      setPref("translateSource", "claude");
+      await wait(() => secret.value === "synthetic-other-key");
+      checkService("apiKey", "synthetic-other-key");
+      select("sentenceServices", "codex");
+      checkService("login");
+      secret.dispatchEvent(blur);
+      select("sentenceServices", "deeplx");
+      checkService("endpoint");
+      select("sentenceServices", "bing");
+      checkService("noKey");
       assert.deepEqual(JSON.parse(getPref("secretObj") as string), {
+        googleapi: "http://localhost:8080/translate",
+        google: "",
         chatgpt: "updated-settings-key",
         claude: "synthetic-other-key",
       });
-      select("sentenceServices", "codex");
-      assert.isFalse(
-        status.hidden,
-        "OAuth configuration must remain accessible",
+      setPref("sourceLanguage", "fr");
+      setPref("targetLanguage", "ja");
+      await wait(
+        () =>
+          menu("langfrom").selectedItem?.value === "fr" &&
+          menu("langto").selectedItem?.value === "ja",
       );
-      select("sentenceServices", "bing");
-      assert.isTrue(status.hidden);
       select("langfrom", "en");
       select("langto", "ko");
       assert.equal(getPref("translateSource"), "bing");

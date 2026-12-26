@@ -94,6 +94,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       "sourceLanguage",
       "targetLanguage",
       "secretObj",
+      "autoTranslatePage",
       "showOriginalPage",
       "customRawRatio",
       "rawResultOrder",
@@ -105,6 +106,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     setPref("sourceLanguage", "en");
     setPref("targetLanguage", "ko");
     setPref("secretObj", "{}");
+    // This suite starts in manual mode. The fresh-profile default and
+    // persistence across processes are exercised by readerRestart.mjs.
+    setPref("autoTranslatePage", false);
     setPref("showOriginalPage", false);
     setPref("customRawRatio", "0.95");
     setPref("rawResultOrder", true);
@@ -196,10 +200,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     if (checkbox) {
       if (checkbox.getAttribute("aria-checked") === "true") checkbox.click();
     }
-    Zotero.HTTP.request = originalRequest;
-    for (const [key, value] of saved) setPref(key, value);
     if (reader && !closed)
       (reader as unknown as _ZoteroTypes.ReaderTab).close();
+    for (const [key, value] of saved) setPref(key, value);
+    Zotero.HTTP.request = originalRequest;
     if (item) await item.eraseTx();
     if (path) await IOUtils.remove(path, { ignoreAbsent: true });
   });
@@ -403,6 +407,14 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         0,
         "Collapsed host section clips its reading body",
       );
+      enable(true);
+      await Zotero.Promise.delay(650);
+      enable(false);
+      assert.equal(
+        requests.length,
+        before,
+        "A collapsed panel must not automatically send an unsaved PDF page",
+      );
       collapsible.open = true;
       await details.scrollToPane(section.dataset.pane!);
       await Zotero.Promise.delay(300);
@@ -444,7 +456,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     await until(() => result.getBoundingClientRect().width > 100);
     const original = body.querySelector(".page-source") as HTMLElement;
     assert.include(
-      body.querySelector(".reading-build")!.textContent!,
+      body
+        .querySelector(`#${config.addonRef}-translate`)!
+        .getAttribute("tooltiptext")!,
       version,
       "Identify the UI constructor actually rendering, not merely manifest metadata",
     );
@@ -681,6 +695,79 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     assert.equal(result.value, "번역 결과");
   });
 
+  it("shares page work across panels without leaking a blocked retranslation or repeating a failed automatic request", async function () {
+    const running = (Zotero as any)[config.addonInstance];
+    const before = requests.length;
+    body
+      .closest("item-pane-custom-section")!
+      .querySelector<HTMLElement>(".openStandalone")!
+      .click();
+    await until(
+      () =>
+        !!running.data.panel.windowPanel &&
+        !running.data.panel.windowPanel.closed,
+    );
+    const win = running.data.panel.windowPanel as Window;
+    const panel = win.document.querySelector(`${elementPrefix}-panel`)!;
+    const all = panel.querySelector<HTMLButtonElement>(
+      `#${config.addonRef}-translate-all`,
+    )!;
+    const batchStatus = panel.querySelector("[role=status]")!;
+    try {
+      await until(() => batchStatus.textContent!.includes("saved, cached"));
+      all.click();
+      await until(() => all.textContent === "Cancel");
+      reread();
+      assert.include(status.textContent!, "another panel");
+      all.click();
+      await until(() =>
+        batchStatus.textContent!.includes("Translate all stopped"),
+      );
+      translate();
+      await until(() => status.textContent!.includes("saved"));
+      assert.equal(
+        requests.length,
+        before,
+        "Read page must still reuse the saved record",
+      );
+      assert.include(status.textContent!, "saved, cached");
+
+      fail = true;
+      application.pdfViewer!.currentPageNumber = 4;
+      await until(() =>
+        [status, batchStatus].every((line) =>
+          line.textContent!.includes("Test provider unavailable"),
+        ),
+      );
+      assert.deepEqual(
+        requests.slice(before),
+        ["Cache page 0"],
+        "A second visible panel must not automatically retry a failed provider request",
+      );
+      fail = false;
+      translate();
+      await until(
+        () =>
+          result.value === "번역 결과" &&
+          (panel.querySelector(".page-result") as XUL.Textbox).value ===
+            result.value,
+      );
+      assert.equal(
+        requests.length,
+        before + 2,
+        "A deliberate retry updates both panels",
+      );
+    } finally {
+      fail = false;
+      if (all.textContent === "Cancel") all.click();
+      win.close();
+      application.pdfViewer!.currentPageNumber = 1;
+      await until(
+        () => status.textContent!.includes("Page 1") && result.value !== "",
+      );
+    }
+  });
+
   it("updates with real PDF navigation and ignores an older in-flight response", async function () {
     slow = true;
     application.pdfViewer!.currentPageNumber = 2;
@@ -791,7 +878,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         "Standalone defaults to translation-only too",
       );
       assert.include(
-        panel.querySelector(".reading-build")!.textContent!,
+        panel
+          .querySelector(`#${config.addonRef}-translate`)!
+          .getAttribute("tooltiptext")!,
         version,
       );
       const oldFont = getPref("fontSize") as string;
@@ -833,7 +922,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       assert.exists(pageControl);
       assert.isFalse(pageControl.disabled);
       assert.isAbove(pageControl.getBoundingClientRect().width, 0);
+      assert.equal(pageControl.getAttribute("aria-checked"), "false");
       pageControl.click();
+      assert.equal(checkbox.getAttribute("aria-checked"), "true");
       await until(
         () =>
           (panel.querySelector(".page-result") as XUL.Textbox).value ===
@@ -937,11 +1028,11 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       const right = taskButtons[1].getBoundingClientRect();
       assert.deepEqual(
         taskButtons.map((button) => button.textContent),
-        ["Translate", "Translate all"],
+        ["Retranslate", "Translate all"],
       );
       assert.equal(
         taskButtons[0].getAttribute("aria-label"),
-        "Translate current page",
+        "Retranslate current page",
       );
       assert.isBelow(
         Math.abs(left.y - right.y),
@@ -1000,16 +1091,27 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       panel.style.removeProperty("width");
 
       Zotero.getMainWindow().Zotero_Tabs.select("zotero-pane");
-      panel.render();
-      assert.isTrue(pageControl.disabled);
+      await until(() => pageControl.disabled);
       assert.isAbove(pageControl.getBoundingClientRect().width, 0);
       assert.include(
         panel.querySelector("[role=status]")!.textContent!,
         "requires an open PDF reader tab",
       );
+      application.pdfViewer!.currentPageNumber = 5;
+      await Zotero.Promise.delay(650);
+      assert.equal(
+        requests.length,
+        beforeResize,
+        "An inactive tab must not send page text",
+      );
+      application.pdfViewer!.currentPageNumber = 4;
       Zotero.getMainWindow().Zotero_Tabs.select(reader.tabID);
-      panel.render();
-      assert.isFalse(pageControl.disabled);
+      await until(() => !pageControl.disabled);
+      await until(
+        () => standaloneResult.querySelector(".reading-body") !== null,
+      );
+      assert.equal(pageControl.getAttribute("aria-checked"), "true");
+      assert.equal(requests.length, beforeResize);
     } finally {
       Zotero.getMainWindow().Zotero_Tabs.select(reader.tabID);
       win.close();
@@ -1212,6 +1314,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       "page 4/16",
       "Saved pages 1–2 and blank page 3 are skipped before the next request",
     );
+    const progress = body.querySelector<HTMLProgressElement>(".page-progress")!;
+    assert.isFalse(progress.hidden);
+    assert.equal(progress.max, 16);
+    assert.equal(progress.value, 3);
     application.pdfViewer!.currentPageNumber = 2;
     await until(
       () =>
@@ -1284,6 +1390,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     resolveSlow!();
     resolveSlow = undefined;
     await until(() => status.textContent!.includes("Translate all stopped"));
+    assert.isTrue(progress.hidden);
     assert.equal(
       requests.length,
       interrupted,
@@ -1437,7 +1544,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     }
   });
 
-  it("keeps an immediate Translate all replacement alive when Auto OFF stops a pending PDF extraction", async function () {
+  it("keeps Translate all independent of Auto and accepts an immediate replacement after Cancel during PDF extraction", async function () {
     enable(false);
     const fixturePath = PathUtils.join(
       PathUtils.tempDir,
@@ -1458,6 +1565,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     let all: HTMLButtonElement | undefined;
     let restoreTextContent: (() => void) | undefined;
     let extractions = 0;
+    let operatorReads = 0;
     try {
       await IOUtils.writeUTF8(fixturePath, makePDF());
       fixtureItem = await Zotero.Attachments.importFromFile({
@@ -1501,8 +1609,14 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         await fixtureApplication.pdfDocument!.getPage(1),
       ) as _ZoteroTypes.Reader.PDFPageProxy;
       const getTextContent = pdfPage.getTextContent;
+      const getOperatorList = pdfPage.getOperatorList;
+      pdfPage.getOperatorList = (...args) => {
+        if (!args.length) ++operatorReads;
+        return getOperatorList.call(pdfPage, ...args);
+      };
       restoreTextContent = () => {
         pdfPage.getTextContent = getTextContent;
+        pdfPage.getOperatorList = getOperatorList;
       };
       pdfPage.getTextContent = async (...args) => {
         const content = await getTextContent.call(pdfPage, ...args);
@@ -1524,6 +1638,8 @@ describe("PDF page reader with stubbed provider HTTP", function () {
 
       fixtureToggle.click();
       assert.equal(fixtureToggle.getAttribute("aria-checked"), "false");
+      assert.equal(all.textContent, "Cancel", "Auto only controls page turns");
+      all.click();
       assert.equal(all.textContent, "Translate all");
       all.click();
       await until(() => all!.textContent === "Cancel");
@@ -1542,7 +1658,12 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       assert.equal(
         extractions,
         2,
-        "The old batch's finalizer must let the queued replacement extract its page",
+        `The replacement should extract its page: ${fixtureStatus.textContent}`,
+      );
+      assert.equal(
+        operatorReads,
+        0,
+        "Cancelled text extraction skips PDF operators",
       );
       assert.equal(all.textContent, "Cancel");
       assert.isTrue(manual.disabled);
@@ -2865,6 +2986,16 @@ describe("PDF page reader with stubbed provider HTTP", function () {
             .textContent!.includes("· saved"),
       );
       const beforeReverse = requests.length;
+      const auto =
+        matchPanel.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      auto.click();
+      await until(() =>
+        matchPanel
+          .querySelector('[role="status"]')!
+          .textContent!.includes("saved, cached"),
+      );
+      assert.equal(switchControl.getAttribute("aria-checked"), "true");
+      assert.include(source.value, readingFixture.title);
       const originButtons = Array.from(
         matchResult.querySelectorAll(".reading-origin button"),
       ) as HTMLButtonElement[];
@@ -2896,6 +3027,11 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       pageTwoLink.click();
       await Zotero.Promise.delay(100);
       await until(() => fixtureApplication.pdfViewer!.currentPageNumber === 2);
+      assert.include(
+        source.value,
+        readingFixture.title,
+        "Jumping to a continued fragment must not replace page 1 in the other Auto panel",
+      );
       const secondSpans = () =>
         Array.from(
           pdfDoc.querySelectorAll(
@@ -2931,8 +3067,16 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         continuedParagraph,
         "Programmatic source navigation retains displayed paragraphs",
       );
-      continuedParagraph.click();
+      const sourceButton = continuedParagraph.querySelector<HTMLButtonElement>(
+        ".reading-source-link",
+      )!;
+      assert.include(sourceButton.getAttribute("aria-label")!, "PDF page 1");
+      assert.isFalse(continuedParagraph.hasAttribute("role"));
+      sourceButton.focus();
+      sourceButton.click();
       await until(() => fixtureApplication.pdfViewer!.currentPageNumber === 1);
+      auto.click();
+      assert.equal(switchControl.getAttribute("aria-checked"), "false");
       assert.equal(
         requests.length,
         beforeReverse,

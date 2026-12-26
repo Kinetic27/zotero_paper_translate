@@ -8,6 +8,7 @@ import {
 import {
   registerReaderTabPanel,
   updateReaderTabPanels,
+  updateStandalonePanel,
 } from "./modules/tabpanel";
 import { buildReaderPopup, updateReaderPopup } from "./modules/popup";
 import { registerNotify } from "./modules/notify";
@@ -54,7 +55,7 @@ async function onStartup() {
 
   registerShortcuts();
 
-  registerNotify(["item"]);
+  registerNotify(["item", "tab"]);
 
   registerPrefsWindow();
 
@@ -158,6 +159,7 @@ function onNotify(
     }
   } else if (type === "tab" && ["select", "add", "close"].includes(event)) {
     addon.data.translate.concatKey = false;
+    if (event === "select") updateStandalonePanel();
   } else {
     return;
   }

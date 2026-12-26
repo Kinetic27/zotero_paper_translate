@@ -7,11 +7,7 @@ import {
   registerPrefObserver,
   unregisterPrefObserver,
 } from "../utils/prefs";
-import {
-  getServiceSecret,
-  setServiceSecret,
-  validateServiceSecret,
-} from "../utils/secret";
+import { getServiceSecret, setServiceSecret } from "../utils/secret";
 import { createServiceSettingsDialog } from "../utils";
 import { services } from "./services";
 import {
@@ -34,6 +30,17 @@ export function registerPrefsWindow() {
 export function registerPrefsScripts(window: Window) {
   addon.data.prefs.window = window;
   const doc = window.document;
+  const auto = doc.getElementById(
+    makeId("autoTranslatePage"),
+  ) as HTMLInputElement;
+  const updateAuto = () => {
+    auto.checked = getPref("autoTranslatePage") === true;
+  };
+  updateAuto();
+  auto.addEventListener("change", () => {
+    setPref("autoTranslatePage", auto.checked);
+  });
+
   const typography = [
     ["fontSize", getReaderFontSize, setReaderFontSize],
     ["lineHeight", getReaderLineHeight, setReaderLineHeight],
@@ -52,18 +59,6 @@ export function registerPrefsScripts(window: Window) {
       input.value = String(get());
     });
   }
-  const typographyObservers = typography.map(([id]) =>
-    registerPrefObserver(id, updateTypography),
-  );
-  window.addEventListener(
-    "unload",
-    () => {
-      for (const observer of typographyObservers)
-        unregisterPrefObserver(observer);
-    },
-    { once: true },
-  );
-
   ztoolkit.UI.replaceElement(
     {
       tag: "menulist",
@@ -75,10 +70,11 @@ export function registerPrefsScripts(window: Window) {
       listeners: [
         {
           type: "command",
-          listener: () => {
-            const control = doc.getElementById(makeId("sentenceServices"))!;
-            setPref("translateSource", control.getAttribute("value")!);
-            updateSentenceSecret(true);
+          listener: (event: Event) => {
+            setPref(
+              "translateSource",
+              (event.currentTarget as XUL.MenuList).value,
+            );
             addon.hooks.onReaderTabPanelRefresh();
           },
         },
@@ -101,6 +97,7 @@ export function registerPrefsScripts(window: Window) {
     doc.getElementById(makeId("sentenceServices-placeholder"))!,
   );
 
+  const languageObservers: symbol[] = [];
   for (const [id, preference] of [
     ["langfrom", "sourceLanguage"],
     ["langto", "targetLanguage"],
@@ -116,9 +113,8 @@ export function registerPrefsScripts(window: Window) {
         listeners: [
           {
             type: "command",
-            listener: () => {
-              const control = doc.getElementById(makeId(id))!;
-              setPref(preference, control.getAttribute("value")!);
+            listener: (event: Event) => {
+              setPref(preference, (event.currentTarget as XUL.MenuList).value);
               addon.hooks.onReaderTabPanelRefresh();
             },
           },
@@ -136,48 +132,101 @@ export function registerPrefsScripts(window: Window) {
       },
       doc.getElementById(makeId(`${id}-placeholder`))!,
     );
+    const menu = doc.querySelector<XUL.MenuList>(`#${makeId(id)}`)!;
+    languageObservers.push(
+      registerPrefObserver(preference, () => {
+        menu.value = String(getPref(preference));
+      }),
+    );
   }
 
+  const serviceMenu = doc.querySelector<XUL.MenuList>(
+    `#${makeId("sentenceServices")}`,
+  )!;
   const secret = doc.getElementById(
     makeId("sentenceServicesSecret"),
   ) as HTMLInputElement;
-  secret.addEventListener("blur", () => {
-    const serviceId = getPref("translateSource") as string;
-    const value = secret.value.trim();
-    secret.value = value;
-    if (value !== getServiceSecret(serviceId))
-      setServiceSecret(serviceId, value);
-  });
-  updateSentenceSecret(false);
-}
-
-function updateSentenceSecret(showValidationError: boolean) {
-  const window = addon.data.prefs.window;
-  if (!window) return;
-  const doc = window.document;
-  const serviceId = getPref("translateSource") as string;
-  const result = validateServiceSecret(serviceId, (validation) => {
-    if (showValidationError && !validation.status) {
-      window.alert(
-        `You see this because the translation service ${serviceId} requires SECRET, which is NOT correctly set.\n\nDetails:\n${validation.info}`,
-      );
-    }
-  });
-  (
-    doc.getElementById(makeId("sentenceServicesSecret")) as HTMLInputElement
-  ).value = result.secret;
+  const label = doc.querySelector<HTMLElement>(
+    `label[control="${secret.id}"]`,
+  )!;
+  const url = doc.getElementById(makeId("googleURL")) as HTMLInputElement;
+  const urlLabel = doc.querySelector<HTMLElement>(
+    `label[control="${url.id}"]`,
+  )!;
+  const urlError = doc.getElementById(makeId("googleURLError"))!;
+  const hints = doc.getElementById(makeId("sentenceServicesHint"))!;
   const status = doc.querySelector<XUL.Button>(
     `#${makeId("sentenceServicesStatus")}`,
   )!;
-  const service = addon.data.translate.services.getServiceById(serviceId)!;
-  status.hidden = !service.config;
-  status.onclick = null;
-  if (service.config) {
-    status.label = getString("service-dialog-config");
-    status.onclick = () => {
-      void createServiceSettingsDialog(service);
-    };
+  let owner: string | undefined;
+  let activeInput: HTMLInputElement | undefined;
+  url.addEventListener("input", () => {
+    urlError.textContent = "";
+  });
+  for (const input of [secret, url]) {
+    input.addEventListener("blur", () => {
+      if (!owner || input !== activeInput) return;
+      input.value = input.value.trim();
+      if (input === url) {
+        urlError.textContent = url.validationMessage;
+        if (!url.validity.valid) return;
+      }
+      if (input.value !== getServiceSecret(owner))
+        setServiceSecret(owner, input.value);
+    });
   }
+
+  const updateService = () => {
+    const serviceId = getPref("translateSource") as string;
+    const service = services.getServiceById(serviceId);
+    // Save a focused edit to its original service before a reader-side switch.
+    if (owner !== serviceId) activeInput?.blur();
+    serviceMenu.value = serviceId;
+    const isGoogle = serviceId === "google" || serviceId === "googleapi";
+    const needsKey =
+      !isGoogle && (!!service?.defaultSecret || !!service?.secretValidator);
+    owner = serviceId;
+    activeInput = isGoogle ? url : needsKey ? secret : undefined;
+    secret.value = needsKey ? getServiceSecret(serviceId) : "";
+    secret.hidden = label.hidden = !needsKey;
+    url.value = isGoogle ? getServiceSecret(serviceId) : "";
+    url.hidden = urlLabel.hidden = !isGoogle;
+    urlError.textContent = url.validationMessage;
+    const hint = needsKey
+      ? "apiKey"
+      : serviceId === "codex"
+        ? "login"
+        : serviceId === "deeplx"
+          ? "endpoint"
+          : "noKey";
+    for (const span of Array.from(
+      hints.querySelectorAll("span"),
+    ) as HTMLElement[]) {
+      span.hidden = !span.dataset.l10nId?.endsWith(`pref-service-${hint}`);
+    }
+    status.hidden = !service?.config;
+    status.onclick = null;
+    if (service?.config) {
+      status.label = getString("service-dialog-config");
+      status.onclick = () => {
+        void createServiceSettingsDialog(service);
+      };
+    }
+  };
+  updateService();
+  const observers = [
+    ...languageObservers,
+    ...typography.map(([id]) => registerPrefObserver(id, updateTypography)),
+    registerPrefObserver("autoTranslatePage", updateAuto),
+    registerPrefObserver("translateSource", updateService),
+  ];
+  window.addEventListener(
+    "unload",
+    () => {
+      for (const observer of observers) unregisterPrefObserver(observer);
+    },
+    { once: true },
+  );
 }
 
 function makeId(type: string) {

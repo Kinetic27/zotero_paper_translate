@@ -13,7 +13,8 @@ export class ReadingPane extends HTMLElement {
     );
   }
   setBlocks(blocks: ReadingBlock[]) {
-    this.blocks = this.classList.contains("page-result")
+    const isResult = this.classList.contains("page-result");
+    this.blocks = isResult
       ? blocks
           .filter(
             (block) =>
@@ -154,19 +155,26 @@ export class ReadingPane extends HTMLElement {
           } else element.append(doc.createTextNode(piece));
         }
       } else element.textContent = block.text;
-      if (block.origins.length) {
-        if (this.classList.contains("page-result")) {
-          element.tabIndex = 0;
-          element.setAttribute("role", "link");
-          element.setAttribute(
-            "aria-label",
-            `Show PDF source: ${block.text.slice(0, 100)}`,
-          );
-        }
-        const pages = [...new Set(block.origins.map((origin) => origin.page))];
+      const pages = [...new Set(block.origins.map((origin) => origin.page))];
+      if (pages.length) {
         element.dataset.pages = pages.join(",");
         element.dataset.origins = JSON.stringify(block.origins);
         element.title = `Source page${pages.length === 1 ? "" : "s"} ${pages.join(", ")}${block.continued ? " (continued paragraph)" : ""}`;
+        const source = block.origins.find((origin) => origin.rects?.length);
+        if (isResult && source) {
+          const button = doc.createElementNS(
+            "http://www.w3.org/1999/xhtml",
+            "button",
+          );
+          button.className = "reading-source-link";
+          button.setAttribute("type", "button");
+          button.title = `Show source on PDF page ${source.page}`;
+          button.setAttribute(
+            "aria-label",
+            `${button.title}: ${block.text.slice(0, 80)}`,
+          );
+          element.append(button);
+        }
       }
       if (block.continued) {
         const label = doc.createElementNS(
@@ -175,19 +183,23 @@ export class ReadingPane extends HTMLElement {
         );
         label.className = "reading-origin";
         label.textContent = "Continued · source pages ";
-        for (const page of [
-          ...new Set(block.origins.map((origin) => origin.page)),
-        ]) {
+        for (const page of pages) {
+          const origins = block.origins.filter(
+            (origin) => origin.page === page,
+          );
+          const canNavigate =
+            isResult && origins.some((origin) => origin.rects?.length);
           const link = doc.createElementNS(
             "http://www.w3.org/1999/xhtml",
-            this.classList.contains("page-result") ? "button" : "span",
+            canNavigate ? "button" : "span",
           );
           link.textContent = String(page);
-          link.setAttribute("type", "button");
-          link.dataset.origins = JSON.stringify(
-            block.origins.filter((origin) => origin.page === page),
-          );
-          link.title = `Show source fragment on PDF page ${page}`;
+          link.dataset.origins = JSON.stringify(origins);
+          if (canNavigate) {
+            link.setAttribute("type", "button");
+            link.title = `Show source fragment on PDF page ${page}`;
+            link.setAttribute("aria-label", link.title);
+          }
           label.append(link);
         }
         fragment.append(label);

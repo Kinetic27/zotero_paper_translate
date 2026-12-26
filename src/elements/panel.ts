@@ -16,7 +16,6 @@ import {
 } from "../utils/readerSettings";
 import { LANG_CODE } from "../utils/config";
 import {
-  pageReaderMarkup,
   initPageReader,
   renderPageReader,
   destroyPageReader,
@@ -29,29 +28,40 @@ export class TranslatorPanel extends PluginCEBase {
 
   get content() {
     const services = this._addon.data.translate.services as TranslationServices;
+    const build = `Zotero Translation Reader ${version} · PDF page mode`;
     const content = MozXULElement.parseXULToFragment(`
 <linkset>
   <html:link rel="localization" href="${config.addonRef}-panel.ftl" />
   <html:link rel="stylesheet" href="chrome://${config.addonRef}/content/styles/panel.css?v=${version}" />
 </linkset>
 <hbox id="engine" align="center">
-  <menulist id="services" native="true"><menupopup /></menulist>
-  <button id="translate" label="Read page" tooltiptext="Open the saved page translation, or translate if none exists" />
+  <menulist id="services" native="true" aria-label="Translation service"><menupopup /></menulist>
+  <button id="translate" label="Read page" tooltiptext="Open the saved page translation, or translate if none exists.&#10;${build}" />
 </hbox>
 <hbox id="language" align="center">
-  <menulist id="langfrom" class="lang-menulist" native="true"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
-  <toolbarbutton id="swap-language" class="icon-button" data-l10n-id="swapLanguage" />
-  <menulist id="langto" class="lang-menulist" native="true"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
+  <menulist id="langfrom" class="lang-menulist" native="true" aria-label="Source language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
+  <toolbarbutton id="swap-language" class="icon-button" aria-label="Swap languages" data-l10n-id="swapLanguage" />
+  <menulist id="langto" class="lang-menulist" native="true" aria-label="Target language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
 </hbox>
 <html:div class="reader-toolbar">
-${pageReaderMarkup}
-<html:div class="reader-typography" role="group" aria-label="Reader text appearance">
-  <html:button id="font-decrease" type="button" aria-label="Decrease font size" title="Decrease font size">A−</html:button>
-  <html:input id="font-size" type="number" min="${READER_FONT_MIN}" max="${READER_FONT_MAX}" step="1" aria-label="Font size" title="Font size" />
-  <html:button id="font-increase" type="button" aria-label="Increase font size" title="Increase font size">A+</html:button>
+  <div xmlns="http://www.w3.org/1999/xhtml" class="page-reading-mode">
+    <div class="page-actions" role="group" aria-label="Reading options">
+      <button type="button" role="switch" aria-label="Automatic current PDF page translation">Auto</button>
+      <button id="show-original" type="button" role="switch" aria-label="Show original">Original</button>
+    </div>
+    <div class="reader-typography" role="group" aria-label="Reader text appearance">
+      <button id="font-decrease" type="button" aria-label="Decrease font size" title="Decrease font size">A−</button>
+      <input id="font-size" type="number" min="${READER_FONT_MIN}" max="${READER_FONT_MAX}" step="1" aria-label="Font size" title="Font size" />
+      <button id="font-increase" type="button" aria-label="Increase font size" title="Increase font size">A+</button>
+    </div>
+    <div class="page-tasks" role="group" aria-label="Translation actions">
+      <button id="retranslate-page" type="button" title="Request a new translation; replace the saved result only on success">Translate</button>
+      <button id="translate-all" type="button">Translate all</button>
+    </div>
+    <p role="status" aria-live="polite"></p>
+    <progress class="page-progress" aria-label="Translation progress" hidden="true"></progress>
+  </div>
 </html:div>
-</html:div>
-<html:div class="reading-build">Zotero Translation Reader ${version} · PDF page mode</html:div>
 <html:${elementPrefix}-reading-pane id="raw-text" class="page-source" hidden="true" role="region" tabindex="0" aria-label="Current PDF page text" />
 <html:div id="source-separator" class="separator" hidden="true" />
 <html:${elementPrefix}-reading-pane id="result-text" class="page-result" role="region" tabindex="0" aria-label="Current PDF page translation" />
@@ -140,6 +150,10 @@ ${pageReaderMarkup}
     }
     const input = this._queryID("font-size") as HTMLInputElement | null;
     if (input) input.value = String(fontSize);
+    const decrease = this._queryID("font-decrease") as HTMLButtonElement;
+    const increase = this._queryID("font-increase") as HTMLButtonElement;
+    decrease.disabled = fontSize <= READER_FONT_MIN;
+    increase.disabled = fontSize >= READER_FONT_MAX;
   };
 
   private decreaseFont = () => {

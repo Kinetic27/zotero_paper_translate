@@ -119,11 +119,17 @@ jobs:
           {
             echo "$title"
             echo
+            echo "**페이지 자동 번역(Auto)은 기본으로 켜집니다.** 2.4.43 이하에서 업데이트한 경우에도 적용됩니다. 읽기 패널이 보일 때 현재 페이지의 저장본이 없으면 번역할 텍스트를 선택한 서비스로 전송하며 요금이 발생할 수 있습니다."
+            echo
+            echo "민감한 PDF를 열기 전에는 Zotero 설정 → Zotero Translation Reader → Reading에서 Auto를 끄세요. 사이드바와 별도 창이 설정을 공유하며 재시작해도 유지됩니다. 선택 텍스트 자동 번역은 별도 기능입니다."
+            echo
+            echo "- Read page는 저장본을 먼저 확인합니다. 새 번역을 요청하는 버튼은 저장본이 표시되면 Retranslate로 바뀝니다."
+            echo "- Translate all은 진행률을 보여 주며, Cancel로 중단해도 완료된 페이지는 남습니다."
+            echo "- 접힌 패널과 비활성 탭의 자동 요청을 막고, 두 창이 같은 요청을 중복하는 문제를 줄였습니다."
             echo "- 원문 수식·그림·표를 PDF에서 렌더링해 번역문과 함께 읽습니다."
             echo "- 성공한 페이지 번역을 로컬에 저장하고 다시 열 때 그대로 불러옵니다."
             echo "- ChatGPT 계정은 브라우저 OAuth로 직접 연결하며 별도 CLI가 필요 없습니다."
             echo "- Google, Google(API), Bing, DeepLX, ChatGPT, Claude, Gemini, OpenAI Auth 여덟 가지 번역 서비스를 지원합니다."
-            echo "- 읽기 도구 모음을 두 줄로 압축했고 본문 최대 너비 제한을 없애 가용 너비를 모두 사용합니다."
             echo
             echo '설치: Zotero → 도구 → 플러그인 → 톱니바퀴 → 파일에서 플러그인 설치에서 `zotero-translation-reader.xpi`를 선택합니다. 지원 범위는 Zotero 7.9.9–10.9.9입니다.'
             echo

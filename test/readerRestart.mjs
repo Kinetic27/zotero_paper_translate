@@ -55,13 +55,16 @@ import { getPref, setPref, clearPref } from "../src/utils/prefs";
 if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence)}) {
   describe.only("Reader across real Zotero processes", function () {
     this.timeout(60000);
-    it("restores the actual saved translation without another provider request", async function () {
+    it("translates automatically by default and restores both Auto OFF and the saved translation after restart", async function () {
       assert.isTrue(Zotero.DataDirectory.dir.replace(/\\\\/g, "/").endsWith("/.scaffold/test/data"));
       await Promise.all([Zotero.initializationPromise, Zotero.unlockPromise, Zotero.uiReadyPromise]);
       const phase = Number(Services.env.get("ZOTERO_READER_RESTART_PHASE"));
       const expected = ${JSON.stringify(expected)};
-      const keys = ["translateSource", "sourceLanguage", "targetLanguage", "fontSize", "showOriginalPage"];
-      let previous: { key: string; value?: string | number | boolean }[] = keys.map(key => ({ key, value: getPref(key) }));
+      const keys = ["translateSource", "sourceLanguage", "targetLanguage", "fontSize", "showOriginalPage", "autoTranslatePage"];
+      let previous: { key: string; value?: string | number | boolean }[] = keys.map(key => ({
+        key,
+        value: Services.prefs.prefHasUserValue(config.prefsPrefix + "." + key) ? getPref(key) : undefined,
+      }));
       let item: Zotero.Item | undefined;
       let reader: _ZoteroTypes.ReaderInstance<"pdf"> | undefined;
       let preserve = false;
@@ -91,11 +94,28 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
         }
         return originalRequest.call(Zotero.HTTP, method as "GET", url, options);
       }) as typeof Zotero.HTTP.request;
-      const open = async () => {
+      let restorePane: (() => void) | undefined;
+      const closeReader = () => {
+        restorePane?.();
+        restorePane = undefined;
+        if (reader) (reader as unknown as _ZoteroTypes.ReaderTab).close();
+        reader = undefined;
+      };
+      const open = async (expectAuto: boolean) => {
         reader = await Zotero.Reader.open(item!.id) as _ZoteroTypes.ReaderInstance<"pdf">;
         await reader._initPromise;
         await reader._internalReader._primaryView.initializedPromise;
-        const doc = Zotero.getMainWindow().document;
+        const win = Zotero.getMainWindow();
+        const doc = win.document;
+        const contextPane = win.ZoteroContextPane;
+        const wasCollapsed = contextPane.splitter.getAttribute("state") === "collapsed";
+        let restoreSection: (() => void) | undefined;
+        restorePane = () => {
+          restoreSection?.();
+          if ((contextPane.splitter.getAttribute("state") === "collapsed") !== wasCollapsed) contextPane.togglePane();
+        };
+        (contextPane as typeof contextPane & { collapsed: boolean }).collapsed = false;
+        contextPane.update();
         let panel: HTMLElement | undefined;
         await wait(() => {
           const details = (Array.from(doc.querySelectorAll("item-details")) as (HTMLElement & { tabID: string })[]).find(element => element.tabID === reader!.tabID);
@@ -103,7 +123,24 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
           return !!panel?.querySelector(".page-result");
         });
         observedPanel = panel;
-        return { panel: panel!, result: panel!.querySelector(".page-result") as HTMLElement & { value: string }, status: panel!.querySelector("[role=status]")! };
+        const section = panel!.closest("item-pane-custom-section")!;
+        const collapsible = section.querySelector("collapsible-section") as HTMLElement & { open: boolean };
+        const wasOpen = collapsible.open;
+        restoreSection = () => {
+          collapsible.open = wasOpen;
+        };
+        collapsible.open = true;
+        (section.querySelector(".fullHeight") as HTMLElement).click();
+        const auto = panel!.querySelector("[role=switch]") as HTMLElement;
+        const viewport = section.closest("#zotero-view-item")!;
+        await wait(() => {
+          const box = auto.getBoundingClientRect();
+          const bounds = viewport.getBoundingClientRect();
+          return box.width > 0 && box.height > 0 && box.bottom > bounds.top && box.top < bounds.bottom;
+        });
+        assert.equal(auto.getAttribute("aria-checked"), String(expectAuto), stage + ": Auto switch");
+        assert.strictEqual(getPref("autoTranslatePage"), expectAuto, stage + ": Auto preference");
+        return { panel: panel!, auto, result: panel!.querySelector(".page-result") as HTMLElement & { value: string }, status: panel!.querySelector("[role=status]")! };
       };
       const translate = (panel: HTMLElement) => {
         const event = panel.ownerDocument.createEvent("Event");
@@ -112,6 +149,8 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
       };
       try {
         if (phase === 1) {
+          assert.isFalse(Services.prefs.prefHasUserValue(config.prefsPrefix + ".autoTranslatePage"), "A new profile must use the Auto default");
+          assert.isTrue(getPref("autoTranslatePage"), "Automatic translation must default to ON");
           setPref("translateSource", "googleapi");
           setPref("sourceLanguage", "en");
           setPref("targetLanguage", "ko");
@@ -120,15 +159,16 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
           item = await Zotero.Attachments.importFromFile({ file: ${JSON.stringify(pdfPath)} });
           await IOUtils.setModificationTime((await item.getFilePathAsync())!, ${specimenModified});
           assert.equal((await fileState()).modified, ${specimenModified});
-          stage = "first translation";
-          let view = await open();
-          translate(view.panel);
+          stage = "first automatic translation";
+          let view = await open(true);
           await wait(() => view.result.value === expected && view.status.textContent!.includes("· saved"));
           assert.lengthOf(requests, 1);
-          (reader as unknown as _ZoteroTypes.ReaderTab).close();
-          reader = undefined;
+          stage = "turn Auto off";
+          view.auto.click();
+          await wait(() => view.auto.getAttribute("aria-checked") === "false" && getPref("autoTranslatePage") === false);
+          closeReader();
           stage = "same-process reopen";
-          view = await open();
+          view = await open(false);
           await wait(() => view.result.value === expected && view.status.textContent!.includes("saved, cached"));
           assert.lengthOf(requests, 1);
           Services.prefs.savePrefFile(null);
@@ -142,7 +182,7 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
           assert.isOk(item, "Reopen the same persisted attachment, not a newly imported copy");
           assert.equal((await fileState()).modified, state.file.modified, "Scaffold data restoration must preserve the PDF identity timestamp");
           stage = "fresh-process restore";
-          const view = await open();
+          const view = await open(false);
           await wait(() => view.result.value === expected && view.status.textContent!.includes("saved, cached"));
           assert.lengthOf(requests, 0);
           assert.equal(getPref("fontSize"), "21");
@@ -159,7 +199,7 @@ if (Services.env.get("ZOTERO_READER_RESTART_TEST") === ${JSON.stringify(evidence
         throw error;
       } finally {
         Zotero.HTTP.request = originalRequest;
-        if (reader) (reader as unknown as _ZoteroTypes.ReaderTab).close();
+        closeReader();
         if (!preserve) {
           if (item) await item.eraseTx();
           for (const entry of previous) {

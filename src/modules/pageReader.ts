@@ -1,6 +1,11 @@
 import { config } from "../../package.json";
 import { elementPrefix } from "../utils/elementIdentity";
-import { getPref, setPref } from "../utils/prefs";
+import {
+  getPref,
+  setPref,
+  registerPrefObserver,
+  unregisterPrefObserver,
+} from "../utils/prefs";
 import type { TranslateTask } from "../utils/task";
 import type Addon from "../addon";
 import { renderReadingMedia } from "./pdfMedia";
@@ -16,10 +21,14 @@ import type { ReadingPane } from "../elements/readingPane";
 import {
   pageStorageContext,
   readSavedPage,
+  type SavedPage,
   writeSavedPage,
 } from "./pageStorage";
 
 const sessions = new Map<HTMLElement, PageReader>();
+type PageRequest = "auto" | "read" | "refresh";
+type PageUpdate = { tabID: string; page: number; error?: string };
+type SourceJump = { tabID: string; page?: number };
 type SourcePosition = {
   pageIndex?: number;
   rects?: number[][];
@@ -29,29 +38,27 @@ export function matchPDFSelection(
   reader: _ZoteroTypes.ReaderInstance,
   position: SourcePosition,
 ) {
+  sendToPanels("match-selection", { reader, position });
+}
+function sendToPanels(name: string, detail: unknown, sender?: HTMLElement) {
   // Reader hooks live in the addon sandbox; custom elements live in windows.
   // Deliver through the actual DOM, not a module-local registry in another realm.
   const instance = (Zotero as unknown as Record<string, Addon>)[
     config.addonInstance
   ];
   const documents = Zotero.getMainWindows().map((win) => win.document);
-  const standalone = instance.data.panel.windowPanel;
+  const standalone = instance?.data.panel.windowPanel;
   if (standalone && !standalone.closed) documents.push(standalone.document);
   for (const doc of documents)
     for (const panel of Array.from(
-      doc.querySelectorAll(`${elementPrefix}-panel`),
+      doc.querySelectorAll(`${elementPrefix}-panel[data-personal-reader]`),
     ) as HTMLElement[]) {
+      if (panel === sender) continue;
       const event = doc.createEvent("CustomEvent");
-      event.initCustomEvent(
-        `${config.addonRef}-match-selection`,
-        false,
-        false,
-        { reader, position },
-      );
+      event.initCustomEvent(`${config.addonRef}-${name}`, false, false, detail);
       panel.dispatchEvent(event);
     }
 }
-export const pageReaderMarkup = `<div xmlns="http://www.w3.org/1999/xhtml" class="page-reading-mode"><div class="page-actions" role="group" aria-label="Reading options"><button type="button" role="switch" title="Automatic page translation: OFF" aria-label="Automatic current PDF page translation" aria-checked="false">Auto</button><button id="show-original" type="button" role="switch" title="Show original: OFF" aria-label="Show original" aria-checked="false">Original</button></div><div class="page-tasks" role="group" aria-label="Translation actions"><button id="retranslate-page" type="button" title="Translate this page again; replace the saved result only on success" aria-label="Translate current page">Translate</button><button id="translate-all" type="button" title="Translate unsaved pages in this document">Translate all</button></div><p role="status" aria-live="polite"></p></div>`;
 export function initPageReader(body: HTMLElement) {
   sessions.set(body, new PageReader(body));
 }
@@ -65,20 +72,7 @@ export function destroyPageReader(body: HTMLElement) {
 export function unregisterPageReader() {
   // The addon sandbox and custom-element windows have separate module maps.
   // Shutdown must reach the live DOM owners, not just this realm's empty map.
-  const instance = (Zotero as unknown as Record<string, Addon>)[
-    config.addonInstance
-  ];
-  const documents = Zotero.getMainWindows().map((win) => win.document);
-  const standalone = instance?.data.panel.windowPanel;
-  if (standalone && !standalone.closed) documents.push(standalone.document);
-  for (const doc of documents)
-    for (const panel of Array.from(
-      doc.querySelectorAll("[data-personal-reader]"),
-    ) as HTMLElement[]) {
-      const event = doc.createEvent("Event");
-      event.initEvent(`${config.addonRef}-dispose-reader`, false, false);
-      panel.dispatchEvent(event);
-    }
+  sendToPanels("dispose-reader", null);
   for (const session of sessions.values()) session.destroy();
   sessions.clear();
 }
@@ -89,12 +83,18 @@ class PageReader {
   private generation = 0;
   private activeController?: AbortController;
   private timer?: number;
-  private cache = new Map<string, ReadingBlock[]>();
-  private pages = new Map<number, Promise<ReadingPage>>();
+  private cache = new Map<number, SavedPage>();
+  private pages = new Map<number, ReadingPage>();
   private document?: _ZoteroTypes.Reader.PDFDocumentProxy;
-  private automatic = false;
+  private automatic = getPref("autoTranslatePage") === true;
+  private autoObserver: symbol;
+  private visibilityObserver: IntersectionObserver;
+  private section: Element | null;
+  private inView = false;
+  private pendingPage?: PageRequest;
   private toggle: HTMLButtonElement;
   private status: HTMLElement;
+  private progress: HTMLProgressElement;
   private source: ReadingPane;
   private result: ReadingPane;
   private win: Window;
@@ -151,12 +151,13 @@ class PageReader {
     }
   };
   private work: Promise<unknown> = Promise.resolve();
-  private bulk = false;
-  private bulkEpoch = 0;
   private bulkRun?: symbol;
-  private bypass = false;
+  private get bulk() {
+    return this.bulkRun !== undefined;
+  }
   private lastReadOK = true;
   private lastReadError = "";
+  private sentRequest = false;
   private starting = false;
   private owner = Zotero.Utilities.randomString();
   private storageIdentity = "";
@@ -181,22 +182,83 @@ class PageReader {
     this.listen(this.body, `${config.addonRef}-dispose-reader`, () =>
       this.destroy(),
     );
+    this.listen(this.body, `${config.addonRef}-source-jump`, (event) => {
+      const { tabID, page } = (event as CustomEvent<SourceJump>).detail;
+      if (this.reader?.tabID === tabID) this.markSourceJump(page);
+    });
+    this.listen(this.body, `${config.addonRef}-page-settled`, (event) => {
+      const { tabID, page, error } = (event as CustomEvent<PageUpdate>).detail;
+      if (
+        this.destroyed ||
+        this.bulk ||
+        !this.application ||
+        this.reader?.tabID !== tabID ||
+        page !==
+          (this.application.pdfViewer?.currentPageNumber ||
+            this.application.page) ||
+        (this.pendingPage && this.pendingPage !== "auto")
+      )
+        return;
+      // The global queue serializes providers. Settle queued Auto work before
+      // it can retry a failure in the other window. Don't share PDF data.
+      if (error && this.pendingPage !== "auto") return;
+      if (!error) this.cache.delete(page);
+      this.advanceGeneration();
+      if (error) this.showPageStatus(`Page ${page}: ${error}`);
+      else void this.restoreSaved();
+    });
     this.toggle = body.querySelector('[role="switch"]')!;
     this.status = body.querySelector('[role="status"]')!;
+    this.progress = body.querySelector(".page-progress")!;
     this.source = body.querySelector(".page-source")!;
     this.result = body.querySelector(".page-result")!;
+    this.display([], []);
+    this.showSwitch();
+    this.autoObserver = registerPrefObserver("autoTranslatePage", () => {
+      this.automatic = getPref("autoTranslatePage") === true;
+      this.showSwitch();
+      // Changing how page turns work must not cancel a manual request or a batch.
+      if (
+        !this.application ||
+        this.bulk ||
+        this.starting ||
+        (this.pendingPage && this.pendingPage !== "auto")
+      )
+        return;
+      if (this.automatic) this.schedule("auto");
+      else if (this.pendingPage === "auto") {
+        this.advanceGeneration();
+        void this.restoreSaved();
+      }
+    });
+    const win = this.win as Window & typeof globalThis;
+    // Zotero animates the section's parent body to height zero on collapse;
+    // the panel itself may keep its last measured size throughout.
+    this.section = body.closest("collapsible-section");
+    if (this.section)
+      this.listen(this.section, "toggle", () => {
+        if (this.pendingPage === "auto") this.schedule("auto");
+      });
+    this.visibilityObserver = new win.IntersectionObserver(
+      (entries) => {
+        const entry = entries.at(-1)!;
+        const visible = entry.isIntersecting && entry.intersectionRatio >= 0.01;
+        if (this.destroyed || visible === this.inView) return;
+        this.inView = visible;
+        if (this.pendingPage === "auto") this.schedule("auto");
+      },
+      { threshold: [0, 0.01] },
+    );
+    this.visibilityObserver.observe(body);
     this.listen(this.control("retranslate-page"), "click", () => {
       if (this.bulk) return;
-      this.bypass = true;
-      void this.bindAndRead();
+      void this.bindAndRead("refresh");
     });
     this.listen(this.control("translate-all"), "click", () => {
       void this.translateAll().catch((error) =>
         this.taskFailure(this.generation, error),
       );
     });
-    this.status.textContent =
-      "Off. Click Translate to read this page, or turn automatic page translation ON.";
     this.listen(this.body, `${config.addonRef}-match-selection`, ((
       event: CustomEvent<{
         reader: _ZoteroTypes.ReaderInstance;
@@ -208,10 +270,7 @@ class PageReader {
         event.detail.position,
       )) as EventListener);
     this.listen(this.toggle, "click", () => {
-      this.automatic = !this.automatic;
-      this.showSwitch();
-      if (this.automatic) void this.bindAndRead();
-      else this.stop(true);
+      setPref("autoTranslatePage", !this.automatic);
     });
     this.listen(this.result, "pointerdown", ((event: PointerEvent) => {
       this.pointerStart = [event.clientX, event.clientY];
@@ -232,16 +291,10 @@ class PageReader {
         return;
       void this.navigateBlock(event.target as Element);
     }) as EventListener);
-    this.listen(this.result, "keydown", ((event: KeyboardEvent) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        void this.navigateBlock(event.target as Element);
-      }
-    }) as EventListener);
     this.listen(this.control("translate"), "command", () => {
       this.updateContext();
       if (this.bulk) return;
-      void this.bindAndRead();
+      void this.bindAndRead("read");
     });
     for (const [id, pref] of [
       ["services", "translateSource"],
@@ -287,11 +340,53 @@ class PageReader {
   }
   private showSwitch() {
     this.toggle.setAttribute("aria-checked", String(this.automatic));
-    this.toggle.textContent = "Auto";
-    this.toggle.title = `Automatic page translation: ${this.automatic ? "ON" : "OFF"}`;
+    this.toggle.title = this.automatic
+      ? "Automatic page translation: ON. Unsaved text is sent to the selected service. Charges may apply."
+      : "Automatic page translation: OFF";
+  }
+  private display(source: ReadingBlock[], result: ReadingBlock[]) {
+    this.source.setBlocks(source);
+    this.result.setBlocks(result);
+    // XULElementBase can remove controls before invoking destroy().
+    if (this.destroyed) return;
+    const refresh = this.control("retranslate-page") as HTMLButtonElement;
+    refresh.textContent = result.length ? "Retranslate" : "Translate";
+    refresh.setAttribute("aria-label", `${refresh.textContent} current page`);
+    (this.control("copy-raw") as XUL.Button).disabled = !source.length;
+    (this.control("copy-result") as XUL.Button).disabled = !result.length;
+    (this.control("copy-both") as XUL.Button).disabled =
+      !source.length || !result.length;
+  }
+  private displaySaved(page: number, record: SavedPage) {
+    this.display(record.source.blocks, record.result);
+    this.showPageStatus(
+      `Page ${page} · ${getPref("translateSource")} (saved, cached)${record.source.blocks.length ? "" : " · no extractable text (OCR is not supported)"}`,
+    );
+  }
+  private updateButtons(available: boolean) {
+    this.toggle.disabled = !available;
+    (this.control("translate") as XUL.Button).disabled =
+      !available || this.bulk;
+    (this.control("retranslate-page") as HTMLButtonElement).disabled =
+      !available || this.bulk;
+    const all = this.control("translate-all") as HTMLButtonElement;
+    all.disabled = !available;
+    all.textContent = this.bulk ? "Cancel" : "Translate all";
+    all.title = this.bulk
+      ? "Stop document translation and keep completed pages"
+      : "Translate unsaved pages in this document. Charges may apply.";
+  }
+  private showProgress(completed: number, total: number) {
+    this.progress.max = total;
+    this.progress.value = completed;
+    this.progress.hidden = false;
   }
   private advanceGeneration() {
     const generation = ++this.generation;
+    if (this.timer !== undefined) this.win.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.pendingPage = undefined;
+    this.progress.hidden = true;
     const controller = this.activeController;
     this.activeController = undefined;
     controller?.abort();
@@ -310,38 +405,33 @@ class PageReader {
     return tabID ? Zotero.Reader.getByTabID(tabID) : undefined;
   }
   updateContext() {
+    if (this.destroyed) return;
     const reader = this.getReader();
-    if (reader !== this.contextReader) {
+    const changedReader = reader !== this.contextReader;
+    if (changedReader) {
       this.stop();
       this.contextReader = reader;
     }
     const available = reader?.type === "pdf";
-    this.toggle.disabled = !available;
-    (this.control("translate") as XUL.Button).disabled =
-      !available || this.bulk;
-    (this.control("retranslate-page") as HTMLButtonElement).disabled =
-      !available || this.bulk;
-    (this.control("translate-all") as HTMLButtonElement).disabled = !available;
-    if (!available)
-      this.status.textContent =
-        "Page mode requires an open PDF reader tab. Select a PDF tab and reopen or refresh this panel.";
+    this.updateButtons(available);
+    if (!available) {
+      this.status.textContent = "Page mode requires an open PDF reader tab.";
+      return;
+    }
     const settings = JSON.stringify([
       getPref("translateSource"),
       getPref("sourceLanguage"),
       getPref("targetLanguage"),
     ]);
-    if (settings !== this.settings) {
+    if (changedReader || settings !== this.settings) {
       this.settings = settings;
-      this.advanceGeneration();
-      if (available && this.automatic) void this.bindAndRead();
-      else if (available && this.application && !this.bulk) {
-        this.source.value = "";
-        this.result.value = "";
-        void this.restoreSaved();
+      if (!changedReader) {
+        this.endBatch();
+        this.advanceGeneration();
+        this.display([], []);
       }
+      void this.bindAndRead("follow");
     }
-    if (available && !this.application && !this.automatic && !this.bulk)
-      void this.bindAndRead(false);
   }
   private configuration(document: _ZoteroTypes.Reader.PDFDocumentProxy) {
     const serviceID = String(getPref("translateSource"));
@@ -387,26 +477,27 @@ class PageReader {
         viewEpoch !== this.savedViewEpoch ||
         generation !== this.generation ||
         document !== application.pdfDocument ||
-        configuration !== this.configuration(document) ||
         application !== this.application ||
         page !== (application.pdfViewer?.currentPageNumber || application.page)
       )
         return;
-      if (saved.record) {
-        this.source.setBlocks(saved.record.source.blocks);
-        this.result.setBlocks(saved.record.result);
+      if (configuration !== this.configuration(document)) {
         this.showPageStatus(
-          `Page ${page} · ${getPref("translateSource")} (saved, cached)${saved.record.source.blocks.length ? "" : " · no extractable text (OCR is not supported)"}`,
+          "Translation settings changed. Use Read page to load the new settings.",
         );
+        return;
+      }
+      if (saved.record) {
+        this.displaySaved(page, saved.record);
       } else if (saved.invalid)
         this.showPageStatus(
           `Page ${page}: saved cache invalid. ${this.bulk ? "Waiting for document translation; no extra request sent." : "Click Translate to recompute; no request was sent."}`,
         );
       else
         this.showPageStatus(
-          this.bulk
+          this.instance.data.pageBulkOwner
             ? `Page ${page} has not been translated yet. Waiting for document translation.`
-            : `Page ${page} has not been translated for these settings. Click Translate (automatic OFF).`,
+            : `Page ${page} has not been translated for these settings. Click Translate.`,
         );
     } catch (error) {
       if (
@@ -484,11 +575,11 @@ class PageReader {
     }
     if (first) {
       first.scrollIntoView({ block: "nearest", behavior: "auto" });
-      this.status.textContent =
-        "Matched PDF selection to displayed paragraphs.";
+      this.showPageStatus("Matched PDF selection to displayed paragraphs.");
     } else
-      this.status.textContent =
-        "No translated paragraph available for this selection. Use Translate on its page; matching sends no request.";
+      this.showPageStatus(
+        "No translated paragraph available for this selection. Use Translate on its page; matching sends no request.",
+      );
   }
   private onSelectionChange = () => {
     if (this.selectionTimer !== undefined)
@@ -506,10 +597,15 @@ class PageReader {
         ._primaryView._iframeWindow?.PDFViewerApplication;
       if (!app?.pdfViewer) return;
       const range = selection.getRangeAt(0);
+      const clients = Array.from(range.getClientRects() || []).filter(
+        (rect) => rect.width > 0 && rect.height > 0,
+      );
+      if (!clients.length) return;
       const matches: SourcePosition[] = [];
       for (const pageElement of Array.from(
         this.selectionDocument!.querySelectorAll(".page[data-page-number]"),
       ) as HTMLElement[]) {
+        if (!range.intersectsNode(pageElement)) continue;
         const number = Number(pageElement.dataset.pageNumber);
         const view = Components.utils.waiveXrays(
           app.pdfViewer.getPageView(number - 1),
@@ -517,10 +613,8 @@ class PageReader {
         if (!view?.viewport) continue;
         const pageBox = pageElement.getBoundingClientRect();
         const rects: number[][] = [];
-        for (const client of Array.from(range.getClientRects() || [])) {
+        for (const client of clients) {
           if (
-            client.width <= 0 ||
-            client.height <= 0 ||
             client.bottom <= pageBox.top ||
             client.top >= pageBox.bottom ||
             client.right <= pageBox.left ||
@@ -548,6 +642,17 @@ class PageReader {
       if (matches.length) this.matchSelection(reader, matches);
     }, 40);
   };
+  private markSourceJump(page?: number) {
+    if (this.navigationExpiry !== undefined)
+      this.win.clearTimeout(this.navigationExpiry);
+    this.navigationPage = page;
+    this.navigationExpiry = undefined;
+    if (page === undefined) return;
+    this.navigationExpiry = this.win.setTimeout(() => {
+      this.navigationPage = undefined;
+      this.navigationExpiry = undefined;
+    }, 1000);
+  }
   private async navigateBlock(target: Element) {
     const element = target.closest<HTMLElement>("[data-origins]");
     const reader = this.getReader();
@@ -561,8 +666,9 @@ class PageReader {
     const origins = JSON.parse(element.dataset.origins!) as TextOrigin[];
     const first = origins.find((origin) => origin.rects?.length);
     if (!first) {
-      this.status.textContent =
-        "PDF coordinates are unavailable for this paragraph.";
+      this.showPageStatus(
+        "PDF coordinates are unavailable for this paragraph.",
+      );
       return;
     }
     const rects = origins
@@ -571,17 +677,13 @@ class PageReader {
     const nextPageRects = origins
       .filter((origin) => origin.page === first.page + 1)
       .flatMap((origin) => origin.rects || []);
-    this.navigationPage =
-      first.page ===
-      (this.application?.pdfViewer?.currentPageNumber || this.application?.page)
-        ? undefined
-        : first.page;
-    if (this.navigationExpiry !== undefined)
-      this.win.clearTimeout(this.navigationExpiry);
-    this.navigationExpiry = this.win.setTimeout(() => {
-      this.navigationPage = undefined;
-      this.navigationExpiry = undefined;
-    }, 1000);
+    // Both the standalone window and the sidebar see PDF.js pagechanging.
+    // A source jump is not a request to translate the destination page.
+    if (first.page !== this.lastPage)
+      sendToPanels("source-jump", {
+        tabID: reader.tabID,
+        page: first.page,
+      } satisfies SourceJump);
     this.clearMatches();
     element.classList.add("reading-match");
     this.selectionDocument?.dispatchEvent(
@@ -599,14 +701,16 @@ class PageReader {
         },
       });
     } catch (error) {
-      this.navigationPage = undefined;
-      this.status.textContent = `PDF source navigation failed: ${String(error)}`;
+      sendToPanels("source-jump", { tabID: reader.tabID } satisfies SourceJump);
+      this.showPageStatus(`PDF source navigation failed: ${String(error)}`);
       return;
     }
     if (!this.destroyed && matchEpoch === this.sourceMatchEpoch) {
       this.sourceMatch = origins;
       this.renderSourceMatch();
-      this.status.textContent = `Showing PDF source on page ${first.page}${origins.some((origin) => origin.page !== first.page) ? "; paragraph includes continued source pages (see tooltip)" : ""}. Source highlight remains until the next match, PDF interaction or page change; no annotation saved.`;
+      this.showPageStatus(
+        `PDF page ${first.page} · Source highlight remains until you interact with the PDF.`,
+      );
     }
   }
   private onPageChange = (event?: { pageNumber?: number }) => {
@@ -618,31 +722,31 @@ class PageReader {
     this.lastPage = number;
     if (this.navigationPage === number) {
       this.navigationPage = undefined;
+      if (this.pendingPage === "auto") this.advanceGeneration();
       return;
     }
     this.navigationPage = undefined;
     this.clearSourceMatch();
-    this.source.value = "";
-    this.result.value = "";
-    this.clearMatches();
+    this.display([], []);
     if (this.bulk) {
       this.showPageStatus(`Page ${number}: checking saved translation…`);
       void this.restoreSaved();
       return;
     }
-    if (this.automatic) this.schedule();
-    else {
-      this.advanceGeneration();
-      this.source.value = "";
-      this.result.value = "";
-      this.status.textContent = `Page ${number}: checking saved translation (automatic OFF)…`;
-      void this.restoreSaved();
-    }
+    this.requestPage("follow");
   };
-  private async bindAndRead(read = true) {
+  private requestPage(mode: PageRequest | "follow" | "batch") {
+    if (mode === "batch" || this.bulk) return;
+    if (mode === "follow" && !this.automatic) {
+      this.advanceGeneration();
+      this.status.textContent = "Checking saved translation…";
+      void this.restoreSaved();
+    } else this.schedule(mode === "follow" ? "auto" : mode);
+  }
+  private async bindAndRead(mode: "follow" | "read" | "refresh" | "batch") {
     if (this.destroyed) return;
     if (this.application) {
-      if (read && !this.bulk) this.schedule();
+      this.requestPage(mode);
       return this.application;
     }
     const reader = this.getReader();
@@ -654,7 +758,12 @@ class PageReader {
       const view = (reader as _ZoteroTypes.ReaderInstance<"pdf">)
         ._internalReader._primaryView;
       await view.initializedPromise;
-      if (generation !== this.generation || this.destroyed) return;
+      if (
+        generation !== this.generation ||
+        this.destroyed ||
+        reader !== this.getReader()
+      )
+        return;
       const application = view._iframeWindow?.PDFViewerApplication;
       if (!application?.pdfDocument || !application.eventBus)
         throw new Error("PDF.js page text API is unavailable in this reader.");
@@ -695,44 +804,81 @@ class PageReader {
       application.eventBus.on("pagechanging", this.onPageChange);
       for (const event of ["pagerendered", "scalechanging", "rotationchanging"])
         application.eventBus.on(event, this.renderSourceMatch);
-      if (read && !this.bulk) this.schedule();
-      else if (!this.bulk) void this.restoreSaved();
+      this.requestPage(mode);
       return application;
     } catch (error) {
       if (generation === this.generation)
         this.status.textContent = String(error);
     }
   }
-  private schedule() {
-    if (this.bulk) return;
+  private canAutoRead() {
+    return (
+      this.automatic &&
+      this.inView &&
+      this.body.isConnected &&
+      (!this.section || this.section.hasAttribute("open")) &&
+      this.reader?.tabID === Zotero.getMainWindow().Zotero_Tabs.selectedID
+    );
+  }
+  private schedule(mode: PageRequest) {
+    if (this.destroyed || this.bulk) return;
+    const generation = this.advanceGeneration();
+    if (mode === "auto" && !this.canAutoRead()) {
+      // Zotero also constructs panels for collapsed sections and background
+      // tabs. Defer work until the user can actually see this reader.
+      this.pendingPage = mode;
+      this.status.textContent =
+        "Automatic translation paused while the panel is hidden.";
+      return;
+    }
     if (
       this.instance.data.pageBulkOwner &&
       this.instance.data.pageBulkOwner !== this.owner
     ) {
-      this.status.textContent =
-        "Whole-document translation is running in another panel. Cancel it there before translating.";
+      if (mode === "auto") void this.restoreSaved();
+      else
+        this.status.textContent =
+          "Whole-document translation is running in another panel. Cancel it there before translating.";
       return;
     }
-    const generation = this.advanceGeneration();
-    if (this.timer !== undefined) this.win.clearTimeout(this.timer);
-    const fresh = this.bypass;
-    this.bypass = false;
+    this.pendingPage = mode;
     this.status.textContent = "Loading current page…";
-    this.timer = this.win.setTimeout(() => {
+    const run = () => {
       this.timer = undefined;
-      if (!this.destroyed && generation === this.generation)
-        this.status.textContent = "Waiting for page translation queue…";
+      if (
+        this.destroyed ||
+        generation !== this.generation ||
+        (mode === "auto" && !this.canAutoRead())
+      )
+        return;
+      this.status.textContent = "Waiting for page translation queue…";
       this.work = this.work
-        .then(() => this.enqueueRead(generation, undefined, fresh))
-        .catch((error) => this.taskFailure(generation, error));
-    }, 350);
+        .then(() => this.enqueueRead(generation, undefined, mode === "refresh"))
+        .catch((error) => this.taskFailure(generation, error))
+        .finally(() => {
+          if (generation !== this.generation) return;
+          this.pendingPage = undefined;
+          this.progress.hidden = true;
+        });
+    };
+    if (mode === "auto") this.timer = this.win.setTimeout(run, 350);
+    else run();
+  }
+  private endBatch() {
+    if (!this.bulk) return;
+    this.bulkRun = undefined;
+    if (this.instance?.data.pageBulkOwner === this.owner)
+      this.instance.data.pageBulkOwner = undefined;
+    this.bulkProgress = "";
+    this.progress.hidden = true;
+    if (!this.destroyed) this.updateButtons(this.getReader()?.type === "pdf");
   }
   private async translateAll() {
     if (this.bulk) {
-      ++this.bulkEpoch;
       this.advanceGeneration();
+      this.endBatch();
       this.status.textContent =
-        "Cancelling whole-document translation; completed pages remain saved.";
+        "Translate all stopped. Completed pages remain saved.";
       return;
     }
     if (this.starting) return;
@@ -741,7 +887,7 @@ class PageReader {
     const intendedReader = this.getReader();
     let bound;
     try {
-      bound = await this.bindAndRead(false);
+      bound = await this.bindAndRead("batch");
     } finally {
       this.starting = false;
     }
@@ -761,24 +907,20 @@ class PageReader {
       return;
     }
     this.instance.data.pageBulkOwner = this.owner;
-    if (this.timer !== undefined) this.win.clearTimeout(this.timer);
     const generation = this.advanceGeneration();
-    const epoch = ++this.bulkEpoch;
     const run = Symbol();
     this.bulkRun = run;
-    this.bulk = true;
     this.bulkProgress = "Translate all: starting";
     this.visiblePageStatus = "";
-    (this.control("translate") as XUL.Button).disabled = true;
-    (this.control("retranslate-page") as HTMLButtonElement).disabled = true;
-    (this.control("translate-all") as HTMLButtonElement).textContent = "Cancel";
+    this.updateButtons(true);
     const count = bound.pdfDocument.numPages;
+    this.showProgress(0, count);
     this.work = this.work
       .then(async () => {
         let completed = 0;
         try {
           for (let page = 1; page <= count; page++) {
-            if (!this.bulk || epoch !== this.bulkEpoch || this.destroyed) break;
+            if (this.bulkRun !== run) break;
             this.bulkProgress = `Translate all: page ${page}/${count}`;
             this.status.textContent = [
               this.bulkProgress,
@@ -789,8 +931,9 @@ class PageReader {
             await this.enqueueRead(generation, page);
             if (!this.lastReadOK || generation !== this.generation) break;
             completed++;
-            if (!this.bulk || epoch !== this.bulkEpoch) break;
-            await Zotero.Promise.delay(250);
+            this.progress.value = completed;
+            if (page < count && this.sentRequest)
+              await Zotero.Promise.delay(250);
           }
           if (!this.destroyed && this.bulkRun === run)
             this.status.textContent =
@@ -798,21 +941,7 @@ class PageReader {
                 ? `Translate all complete: ${completed}/${count} pages saved.`
                 : `Translate all stopped: ${completed}/${count} pages completed; saved pages retained.${this.lastReadOK || !this.lastReadError ? "" : ` Failed page: ${this.lastReadError}`}`;
         } finally {
-          if (this.bulkRun === run) {
-            this.bulkRun = undefined;
-            if (this.instance?.data.pageBulkOwner === this.owner)
-              this.instance.data.pageBulkOwner = undefined;
-            this.bulk = false;
-            this.bulkProgress = "";
-            if (!this.destroyed) {
-              (this.control("translate") as XUL.Button).disabled =
-                this.getReader()?.type !== "pdf";
-              (this.control("retranslate-page") as HTMLButtonElement).disabled =
-                this.getReader()?.type !== "pdf";
-            }
-            (this.control("translate-all") as HTMLButtonElement).textContent =
-              "Translate all";
-          }
+          if (this.bulkRun === run) this.endBatch();
         }
       })
       .catch((error) => this.taskFailure(generation, error));
@@ -834,9 +963,13 @@ class PageReader {
     requestedPage?: number,
     fresh = false,
   ) {
+    if (this.destroyed || generation !== this.generation) return;
+    const auto = this.pendingPage === "auto";
+    if (auto && !this.canAutoRead()) return;
+    if (auto && this.instance.data.pageBulkOwner) return this.restoreSaved();
     this.lastReadOK = false;
     this.lastReadError = "";
-    if (this.destroyed || generation !== this.generation) return;
+    this.sentRequest = false;
     const application = this.application;
     if (!application?.pdfDocument) return;
     const pageNumber =
@@ -856,6 +989,7 @@ class PageReader {
       generation === this.generation &&
       application === this.application &&
       document === application.pdfDocument &&
+      (!auto || this.canAutoRead()) &&
       configuration === this.configuration(document) &&
       (requestedPage !== undefined ||
         pageNumber ===
@@ -864,6 +998,7 @@ class PageReader {
       current() &&
       pageNumber ===
         (application.pdfViewer?.currentPageNumber || application.page);
+    let fromDisk = false;
     try {
       const serviceID = String(getPref("translateSource"));
       const translator = this.instance.data.translate.services;
@@ -875,9 +1010,10 @@ class PageReader {
       const langfrom = String(getPref("sourceLanguage"));
       const langto = String(getPref("targetLanguage"));
       if (visible() && !this.bulk)
-        this.status.textContent = `Page ${pageNumber}: checking PDF file identity…`;
+        this.status.textContent = `Loading page ${pageNumber}…`;
       const item = Zotero.Items.get(this.reader!.itemID!);
       const storage = await pageStorageContext(item, configuration);
+      if (!current()) return;
       if (storage.identity !== this.storageIdentity) {
         this.storageIdentity = storage.identity;
         this.pages.clear();
@@ -885,14 +1021,23 @@ class PageReader {
       }
       const saved = fresh ? {} : await readSavedPage(storage, pageNumber);
       if (!current()) return;
-      if (saved.record) {
+      if (saved.invalid) this.cache.delete(pageNumber);
+      // Both caches are scoped to the validated document and settings above.
+      // Never serialize all of a page's embedded images just to make a map key.
+      const record =
+        saved.record ??
+        (fresh || saved.invalid ? undefined : this.cache.get(pageNumber));
+      if (record) {
+        fromDisk = !!saved.record;
+        if (!fromDisk) {
+          await writeSavedPage(storage, pageNumber, record);
+          if (!current()) return;
+          this.cache.delete(pageNumber);
+          this.cache.set(pageNumber, record);
+        }
         if (visible()) {
           ++this.savedViewEpoch;
-          this.source.setBlocks(saved.record.source.blocks);
-          this.result.setBlocks(saved.record.result);
-          this.showPageStatus(
-            `Page ${pageNumber} · ${serviceID} (saved, cached)${saved.record.source.blocks.length ? "" : " · no extractable text (OCR is not supported)"}`,
-          );
+          this.displaySaved(pageNumber, record);
         }
         this.lastReadOK = true;
         return;
@@ -901,79 +1046,81 @@ class PageReader {
         this.status.textContent = `Page ${pageNumber}: saved cache invalid; recomputing safely.`;
       else if (visible() && !this.bulk)
         this.status.textContent = `Page ${pageNumber}: extracting structured PDF text…`;
-      const load = (number: number): Promise<ReadingPage> => {
-        let pending = this.pages.get(number);
-        if (!pending) {
-          pending = (async () => {
-            if (!current()) throw new Error("Page read superseded");
-            const page = Components.utils.waiveXrays(
-              await document.getPage(number),
-            ) as _ZoteroTypes.Reader.PDFPageProxy;
-            const content = await page.getTextContent();
-            // Text transforms use unrotated PDF user space. Read the native crop
-            // box directly: passing a chrome-realm options object into PDF.js
-            // getViewport can hide scale through Gecko Xrays and yield NaN.
-            const [left, bottom, right, top] = page.view;
-            const geometry = content as GeometryContent;
-            const normalized: GeometryContent = {
-              ...geometry,
-              items: geometry.items.map((item) =>
-                "str" in item
-                  ? {
-                      ...item,
-                      transform: item.transform.map((value, index) =>
-                        index === 4
-                          ? value - left
-                          : index === 5
-                            ? value - bottom
-                            : value,
-                      ),
-                    }
-                  : item,
-              ),
-            };
-            const operators = Components.utils.waiveXrays(
-              await page.getOperatorList(),
-            );
-            const pdfjs = (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)
-              ._internalReader._primaryView._iframeWindow!.pdfjsLib;
-            const structured = reconstructStructuredPage(
-              number,
-              normalized,
-              operators,
-              pdfjs.OPS as unknown as Record<string, number>,
-              right - left,
-              top - bottom,
-            );
-            for (const block of structured.blocks) {
-              for (const origin of block.origins)
-                origin.rects = origin.rects?.map((rect) => [
-                  rect[0] + left,
-                  rect[1] + bottom,
-                  rect[2] + left,
-                  rect[3] + bottom,
-                ]);
-              for (const span of block.inlineMath || [])
-                span.rect = [
-                  span.rect[0] + left,
-                  span.rect[1] + bottom,
-                  span.rect[2] + left,
-                  span.rect[3] + bottom,
-                ];
-            }
-            return await renderReadingMedia(
-              structured,
-              page,
-              (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)
-                ._internalReader._primaryView._iframeWindow!,
-            );
-          })();
-          this.pages.set(number, pending);
-          if (this.pages.size > 10)
-            this.pages.delete(this.pages.keys().next().value!);
-          pending.catch(() => this.pages.delete(number));
+      // A cancelled multi-page extraction can still have siblings in PDF.js.
+      // Only completed pages can be shared with the next generation.
+      const load = async (number: number): Promise<ReadingPage> => {
+        const cachedPage = this.pages.get(number);
+        if (cachedPage) return cachedPage;
+        controller.signal.throwIfAborted();
+        const page = Components.utils.waiveXrays(
+          await document.getPage(number),
+        ) as _ZoteroTypes.Reader.PDFPageProxy;
+        controller.signal.throwIfAborted();
+        const content = await page.getTextContent();
+        controller.signal.throwIfAborted();
+        // Text transforms use unrotated PDF user space. Read the native crop
+        // box directly: passing a chrome-realm options object into PDF.js
+        // getViewport can hide scale through Gecko Xrays and yield NaN.
+        const [left, bottom, right, top] = page.view;
+        const geometry = content as GeometryContent;
+        const normalized: GeometryContent = {
+          ...geometry,
+          items: geometry.items.map((item) =>
+            "str" in item
+              ? {
+                  ...item,
+                  transform: item.transform.map((value, index) =>
+                    index === 4
+                      ? value - left
+                      : index === 5
+                        ? value - bottom
+                        : value,
+                  ),
+                }
+              : item,
+          ),
+        };
+        const operators = Components.utils.waiveXrays(
+          await page.getOperatorList(),
+        );
+        controller.signal.throwIfAborted();
+        const pdfjs = (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)
+          ._internalReader._primaryView._iframeWindow!.pdfjsLib;
+        const structured = reconstructStructuredPage(
+          number,
+          normalized,
+          operators,
+          pdfjs.OPS as unknown as Record<string, number>,
+          right - left,
+          top - bottom,
+        );
+        for (const block of structured.blocks) {
+          for (const origin of block.origins)
+            origin.rects = origin.rects?.map((rect) => [
+              rect[0] + left,
+              rect[1] + bottom,
+              rect[2] + left,
+              rect[3] + bottom,
+            ]);
+          for (const span of block.inlineMath || [])
+            span.rect = [
+              span.rect[0] + left,
+              span.rect[1] + bottom,
+              span.rect[2] + left,
+              span.rect[3] + bottom,
+            ];
         }
-        return pending;
+        const rendered = await renderReadingMedia(
+          structured,
+          page,
+          (this.reader as _ZoteroTypes.ReaderInstance<"pdf">)._internalReader
+            ._primaryView._iframeWindow!,
+        );
+        controller.signal.throwIfAborted();
+        this.pages.set(number, rendered);
+        if (this.pages.size > 10)
+          this.pages.delete(this.pages.keys().next().value!);
+        return rendered;
       };
       const reading = await completeReadingPage(
         pageNumber,
@@ -988,8 +1135,7 @@ class PageReader {
           result: [],
         });
         if (visible()) {
-          this.source.setBlocks(reading.blocks);
-          this.result.value = "";
+          this.display(reading.blocks, []);
           ++this.savedViewEpoch;
           this.showPageStatus(
             `Page ${pageNumber}: no extractable text (OCR is not supported).`,
@@ -1002,28 +1148,12 @@ class PageReader {
         throw new Error(
           "This page exceeds the 60,000-character page translation limit.",
         );
-      const key = JSON.stringify([storage.identity, reading]);
-      const cached = fresh || saved.invalid ? undefined : this.cache.get(key);
-      if (cached !== undefined) {
-        this.cache.delete(key);
-        this.cache.set(key, cached);
-        if (visible()) {
-          this.source.setBlocks(reading.blocks);
-          this.result.setBlocks(cached);
-          ++this.savedViewEpoch;
-          this.showPageStatus(`Page ${pageNumber} · ${serviceID} (cached)`);
-        }
-        await writeSavedPage(storage, pageNumber, {
-          source: reading,
-          result: cached,
-        });
-        this.lastReadOK = true;
-        return;
-      }
       if (visible() && !this.bulk)
         this.status.textContent = `Translating page ${pageNumber} · ${serviceID}…`;
       const translated: ReadingBlock[] = [];
       for (const block of reading.blocks) {
+        if (!this.bulk)
+          this.showProgress(translated.length, reading.blocks.length);
         if (
           block.kind === "abstract" &&
           /^Abstract[.:]?$/i.test(block.text.trim())
@@ -1113,6 +1243,7 @@ class PageReader {
             signal: controller.signal,
           };
           // Providers execute in the plugin sandbox, never the custom-element window.
+          this.sentRequest = true;
           await translator.runTranslationTask(task, {
             noDisplay: true,
             noCache: true,
@@ -1175,23 +1306,17 @@ class PageReader {
           ...(restoredMath.length ? { inlineMath: restoredMath } : {}),
         });
       }
-      if (
-        translated.reduce((sum, block) => sum + block.text.length, 0) <= 120000
-      ) {
-        this.cache.set(key, translated);
-        if (this.cache.size > 12)
-          this.cache.delete(this.cache.keys().next().value!);
-      }
       if (!current()) return;
-      await writeSavedPage(storage, pageNumber, {
-        source: reading,
-        result: translated,
-      });
+      const completed = { source: reading, result: translated };
+      await writeSavedPage(storage, pageNumber, completed);
+      if (!current()) return;
+      this.cache.set(pageNumber, completed);
+      if (this.cache.size > 12)
+        this.cache.delete(this.cache.keys().next().value!);
       this.lastReadOK = true;
       if (visible()) {
         ++this.savedViewEpoch;
-        this.source.setBlocks(reading.blocks);
-        this.result.setBlocks(translated);
+        this.display(reading.blocks, translated);
         if (this.bulk)
           this.showPageStatus(`Page ${pageNumber} · ${serviceID} · saved`);
       }
@@ -1205,6 +1330,8 @@ class PageReader {
       if (visible() && !this.bulk)
         this.status.textContent = `Page ${pageNumber} · ${serviceID}${spans.length > 1 ? ` · includes continuation from pages ${spans.join(", ")}` : ""} · saved${saved.invalid ? " · invalid saved cache recomputed" : ""}`;
     } catch (error) {
+      // Promise.all may have rejected before other PDF pages finished.
+      controller.abort();
       this.lastReadError = String(error);
       if (visible()) {
         this.showPageStatus(`Page ${pageNumber}: ${String(error)}`);
@@ -1212,36 +1339,34 @@ class PageReader {
     } finally {
       if (this.activeController === controller)
         this.activeController = undefined;
+      if (!fromDisk && (this.lastReadOK || this.lastReadError) && visible()) {
+        sendToPanels(
+          "page-settled",
+          {
+            tabID: this.reader!.tabID,
+            page: pageNumber,
+            error: this.lastReadError,
+          } satisfies PageUpdate,
+          this.body,
+        );
+      }
+      if (
+        !this.destroyed &&
+        generation === this.generation &&
+        !this.bulk &&
+        configuration !== this.configuration(document)
+      )
+        this.showPageStatus(
+          "Translation settings changed. Use Read page to load the new settings.",
+        );
     }
   }
-  stop(preserve = false) {
+  private stop() {
     this.clearSourceMatch();
     ++this.savedViewEpoch;
-    if (this.navigationExpiry !== undefined)
-      this.win.clearTimeout(this.navigationExpiry);
-    this.navigationExpiry = undefined;
-    this.navigationPage = undefined;
-    if (this.instance?.data.pageBulkOwner === this.owner)
-      this.instance.data.pageBulkOwner = undefined;
-    this.bulk = false;
-    ++this.bulkEpoch;
-    const translateAll = this.control(
-      "translate-all",
-    ) as HTMLButtonElement | null;
-    if (translateAll) translateAll.textContent = "Translate all";
+    this.markSourceJump();
+    this.endBatch();
     this.advanceGeneration();
-    if (this.timer !== undefined) this.win.clearTimeout(this.timer);
-    this.timer = undefined;
-    this.clearMatches();
-    this.automatic = false;
-    this.showSwitch();
-    if (preserve) {
-      this.cache.clear();
-      this.pages.clear();
-      this.status.textContent =
-        "Automatic page translation: OFF. Displayed paragraphs remain available for matching.";
-      return;
-    }
     this.selectionDocument?.removeEventListener(
       "selectionchange",
       this.onSelectionChange,
@@ -1267,19 +1392,18 @@ class PageReader {
       this.application?.eventBus?.off(event, this.renderSourceMatch);
     this.application = undefined;
     this.reader = undefined;
-    this.automatic = false;
-    this.showSwitch();
+    this.contextReader = undefined;
     this.cache.clear();
     this.pages.clear();
     this.document = undefined;
-    this.source.value = "";
-    this.result.value = "";
-    this.status.textContent =
-      "Off. Click Translate to read this page, or turn automatic page translation ON.";
+    this.display([], []);
+    this.status.textContent = "Off.";
   }
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
+    unregisterPrefObserver(this.autoObserver);
+    this.visibilityObserver.disconnect();
     delete this.body.dataset.personalReader;
     this.stop();
     for (const { element, type, listener } of this.listeners)

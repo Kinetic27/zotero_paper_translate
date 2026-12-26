@@ -11,17 +11,43 @@
       <label data-l10n-id="pref-service-sentenceServices"></label>
       <!-- Replace -->
       <box id="__addonRef__-sentenceServices-placeholder"></box>
-      <label data-l10n-id="pref-service-sentenceServicesSecret"></label>
+      <label
+        control="__addonRef__-sentenceServicesSecret"
+        data-l10n-id="pref-service-sentenceServicesSecret"
+        hidden="true"
+      />
       <html:input
-        type="text"
+        type="password"
+        autocomplete="off"
+        hidden="hidden"
         id="__addonRef__-sentenceServicesSecret"
       ></html:input>
+      <label
+        control="__addonRef__-googleURL"
+        data-l10n-id="pref-service-googleURL"
+        hidden="true"
+      />
+      <html:input
+        id="__addonRef__-googleURL"
+        type="url"
+        pattern="[Hh][Tt][Tt][Pp][Ss]?://\S+"
+        autocomplete="off"
+        aria-describedby="__addonRef__-googleURLError"
+        hidden="hidden"
+      />
       <button id="__addonRef__-sentenceServicesStatus"></button>
     </hbox>
-    <label
-      data-l10n-id="pref-service-hint"
+    <html:div id="__addonRef__-googleURLError" role="alert" />
+    <html:div
+      id="__addonRef__-sentenceServicesHint"
+      aria-live="polite"
       style="padding-left: 18px; margin-top: 8px; margin-bottom: 8px"
-    ></label>
+    >
+      <html:span data-l10n-id="pref-service-noKey" hidden="hidden" />
+      <html:span data-l10n-id="pref-service-apiKey" hidden="hidden" />
+      <html:span data-l10n-id="pref-service-login" hidden="hidden" />
+      <html:span data-l10n-id="pref-service-endpoint" hidden="hidden" />
+    </html:div>
     <hbox align="center">
       <label data-l10n-id="pref-service-langfrom"></label>
       <!-- Replace -->
@@ -33,6 +59,19 @@
   </groupbox>
   <groupbox>
     <label><html:h2 data-l10n-id="pref-reading"></html:h2></label>
+    <html:label>
+      <html:input
+        id="__addonRef__-autoTranslatePage"
+        type="checkbox"
+        aria-describedby="__addonRef__-autoHint"
+      />
+      <html:span data-l10n-id="pref-reading-auto" />
+    </html:label>
+    <html:div
+      id="__addonRef__-autoHint"
+      data-l10n-id="pref-reading-autoHint"
+      style="padding-left: 18px; margin-bottom: 8px"
+    />
     <hbox align="center">
       <label
         control="__addonRef__-fontSize"

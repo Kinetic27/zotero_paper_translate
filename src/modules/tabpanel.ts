@@ -91,6 +91,10 @@ export function updateReaderTabPanels() {
   Object.values(addon.data.panel.activePanels).forEach((refresh: any) =>
     refresh(),
   );
+  updateStandalonePanel();
+}
+
+export function updateStandalonePanel() {
   const win = addon.data.panel.windowPanel;
   if (win && isWindowAlive(win)) {
     updateExtraPanel(win.document);

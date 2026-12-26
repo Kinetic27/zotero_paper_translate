@@ -24,29 +24,31 @@ Translate a page as you read in Zotero. Equations, figures, and tables are shown
 
 1. [Download `zotero-translation-reader.xpi`](https://github.com/Kinetic27/zotero_paper_translate/releases/latest/download/zotero-translation-reader.xpi). This link follows the latest stable release. Each release also includes `SHA256SUMS.txt`.
 2. In Zotero, open **Tools → Plugins → gear menu → Install Plugin From File** and select the XPI.
-3. Open a PDF and select **Zotero Translation Reader** in the right sidebar.
+3. Before opening a PDF, review the options below in **Zotero Settings → Zotero Translation Reader**.
 4. Zotero can check the plugin's published update feed for later versions. Use the gear menu's update check to check immediately. Stable builds use `update.json`; beta builds use `update-beta.json`.
 
 Installing the XPI does not require Node, npm, or a Codex executable.
 
 ## Use
 
-Choose a translation service and the source and target languages. Set any required API key, then open **Config**, choose the endpoint and model, and save.
+**Automatic page translation (Auto) defaults to on for both new installations and upgrades.** Earlier versions did not save the page Auto setting. This is separate from automatic translation of selected text.
 
-Set font size and line spacing in settings, alongside service credentials, languages, Config, and product information. The reader's font controls save to the same setting. Changing the text size sends no translation request.
+1. Under **Service**, choose a translation service and source and target languages (e.g., **English → Korean**). For services that require a key or sign-in, see [Translation services](#translation-services).
+2. Under **Reading**, choose whether to translate pages automatically. **Turn Auto off here before opening a sensitive PDF.** You can also adjust font size and line spacing.
+3. Open a PDF and select **Zotero Translation Reader** in the right sidebar. While the pane is visible, it first looks for a matching local translation of the current page in the selected tab. Only if none exists and Auto is on does it automatically send the text to the selected service. Fees or usage limits may apply.
 
-| Control                       | Action                                                                                                   |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------- |
-| **Read page**                 | Opens the saved translation for the current settings, or translates the page if none is available.       |
-| **Translate**                 | Requests a new translation, even if a saved result exists. Replaces the saved result only after success. |
-| **Auto**                      | Translates as you navigate when enabled. When off, navigation only restores saved results.               |
-| **Original**                  | Shows or hides the extracted original text.                                                              |
-| **Open in standalone window** | Opens a separate reading window.                                                                         |
-| **Translate all**             | Processes the document, skipping valid saved pages. Can be cancelled.                                    |
+With Auto off, opening or navigating a PDF only displays saved translations. Settings, the sidebar, and the standalone window share the same Auto setting, which persists across Zotero restarts.
 
-The first toolbar row holds Auto, Original, and font size, with Translate and Translate all on the row below. Enabled switches have a colored indicator. Controls wrap when the panel is narrow, while paragraphs fill the available reader width.
+| Control                         | Action                                                                                                                                                          |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Read page**                   | Opens the saved page or translates it if none exists, even with Auto off.                                                                                       |
+| **Translate** / **Retranslate** | Always requests a new translation and replaces the saved result only on success. The button reads **Retranslate** when a successful translation is displayed.   |
+| **Translate all**               | Translates pages in order, skipping saved pages and showing progress. Changing Auto does not stop this job. Use **Cancel** to stop it and keep completed pages. |
+| **Original**                    | Shows or hides the extracted original text.                                                                                                                     |
+| Font size                       | Updates the same value as in settings without requesting a new translation.                                                                                     |
+| **Open in standalone window**   | Opens a separate reading window.                                                                                                                                |
 
-Saved translations return when you switch papers or restart Zotero, even with Auto off. The reader looks for a result that matches the PDF and translation settings.
+If the PDF content, service, languages, or model change, the reader looks for a translation that matches the new settings.
 
 PDF modification times, API-key changes, and login-state changes can also prevent it from finding an earlier result, even if the PDF text is unchanged. The saved file stays on disk.
 
@@ -65,13 +67,15 @@ There are eight sentence-translation services. Dictionary services remain separa
 | **Gemini**      | API key, base URL, and model.                                                   |
 | **OpenAI Auth** | Sign in to a ChatGPT account in your browser.                                   |
 
+For **Google** and **Google(API)**, leave the optional base URL blank to use the default server. A custom URL receives the text to translate. Clear the field and leave it to restore that service's default.
+
 Choose **ChatGPT** for an API-key connection, or **OpenAI Auth** to sign in to your ChatGPT account and use its Codex access and limits. A ChatGPT subscription does not provide ordinary OpenAI API credits.
 
 ### ChatGPT account sign-in
 
 1. Select **OpenAI Auth** and open **Config**.
 2. Click **Sign in with ChatGPT** and finish signing in in your browser.
-3. The model list loads after sign-in. Choose **Model** and **Reasoning effort**, then save.
+3. The model list loads after sign-in. Choose **Model** and **Reasoning effort**, then click **Save**.
 
 With Model set to **Automatic**, the reader picks the first available text model in the account catalog's priority order. **Default** effort leaves the override unset and uses the model or server default.
 
@@ -83,7 +87,7 @@ Sign-in temporarily uses `localhost:1455`. If that port is busy, close the other
 
 ### API keys
 
-For ChatGPT, Claude, or Gemini, enter the API key in the selected service's key field. Set the endpoint and model in Config.
+For **ChatGPT**, **Claude**, or **Gemini**, enter the key in the **API key** field in settings. The key is saved when you leave the field. Set the endpoint and model in **Config**, then click **Save**.
 
 - ChatGPT supports OpenAI Chat Completions, Responses, and Anthropic-compatible request formats. Select the format your server expects.
 - Claude accepts a Messages API base URL or full endpoint and a model ID.
@@ -93,7 +97,7 @@ Pricing, rate limits, and endpoint compatibility depend on the provider and serv
 
 ## Data and limitations
 
-The selected translation service receives the text you translate. Check your document's restrictions before sending sensitive material.
+Opening a saved translation sends no text. Even with Auto off, manually requesting a new translation or automatically translating selected text sends that text to the selected service. Check your document's restrictions first.
 
 OpenAI Auth uses Zotero's encrypted login manager to store credentials. Ordinary API keys remain in plugin preferences and do not have the same protection.
 

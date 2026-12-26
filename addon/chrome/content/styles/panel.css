@@ -1,7 +1,10 @@
 __addonElementPrefix__-panel {
+  --reader-gap: 5px;
+  --reader-accent: var(--color-accent, AccentColor);
+  --reader-border: color-mix(in srgb, currentColor 24%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--reader-gap);
   flex: none;
   min-width: 0;
   min-height: 0;
@@ -17,52 +20,43 @@ __addonElementPrefix__-panel linkset {
   display: none;
 }
 
+__addonElementPrefix__-panel [hidden] {
+  display: none !important;
+}
+
 __addonElementPrefix__-panel .separator {
   border-top: var(--material-border);
 }
 
-__addonElementPrefix__-panel .reading-build {
-  font-size: 0.8em;
-  color: var(--fill-secondary);
-}
-
-__addonElementPrefix__-panel .reader-typography {
+__addonElementPrefix__-panel > hbox {
   display: flex;
   align-items: center;
-  grid-column: 2;
-  grid-row: 1;
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 7px;
+  gap: var(--reader-gap);
+  min-width: 0;
+}
+
+__addonElementPrefix__-panel > hbox > :is(button, toolbarbutton, menulist) {
+  min-width: 0;
+  margin: 0;
+}
+
+__addonElementPrefix__-panel > hbox > menulist {
+  flex: 1 1 0;
+}
+
+__addonElementPrefix__-panel .menulist-label {
+  min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-__addonElementPrefix__-panel .reader-typography button {
-  font: inherit;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
-
-__addonElementPrefix__-panel .reader-typography input {
-  width: 36px;
-  height: 28px;
-  padding: 0 2px;
-  border: 0;
-  border-inline: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-  border-radius: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: center;
-  box-sizing: border-box;
-  -moz-appearance: textfield;
+__addonElementPrefix__-panel #__addonRef__-translate {
+  flex: none;
 }
 
 __addonElementPrefix__-panel .icon-button {
+  flex: none;
   width: 24px;
   height: 24px;
   fill: var(--fill-secondary);
@@ -71,11 +65,174 @@ __addonElementPrefix__-panel .icon-button {
   list-style-image: url(chrome://__addonRef__/content/icons/swap.svg);
 }
 
-__addonElementPrefix__-panel #__addonRef__-translate,
-__addonElementPrefix__-panel .lang-menulist,
+__addonElementPrefix__-panel #__addonRef__-copy-container {
+  flex-wrap: wrap;
+}
+
 __addonElementPrefix__-panel #__addonRef__-copy-container button {
-  flex: 1;
-  min-width: auto;
+  flex: 1 1 0;
+  min-width: max-content;
+  padding-inline: 3px;
+}
+
+__addonElementPrefix__-panel .reader-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--reader-gap);
+  border-bottom: var(--material-border);
+  padding-bottom: var(--reader-gap);
+}
+
+__addonElementPrefix__-panel .page-reading-mode {
+  display: contents;
+}
+
+__addonElementPrefix__-panel .page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--reader-gap);
+  margin-inline-end: auto;
+}
+
+__addonElementPrefix__-panel .reader-toolbar button {
+  min-height: max(24px, 1.8em);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+__addonElementPrefix__-panel .reader-toolbar [role="switch"] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 2px;
+}
+
+__addonElementPrefix__-panel [role="switch"]::before {
+  content: "";
+  flex: none;
+  width: 20px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--fill-secondary);
+  border-radius: 6px;
+}
+
+__addonElementPrefix__-panel [role="switch"]::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 4px;
+  top: calc(50% - 4px);
+  border: 4px solid currentColor;
+  border-radius: 50%;
+}
+
+__addonElementPrefix__-panel [role="switch"][aria-checked="true"]::before {
+  background: var(--reader-accent);
+  border-color: var(--reader-accent);
+}
+
+__addonElementPrefix__-panel [role="switch"][aria-checked="true"]::after {
+  inset-inline-start: 12px;
+  border-color: white;
+}
+
+__addonElementPrefix__-panel .reader-typography {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--reader-border);
+  border-radius: 5px;
+}
+
+__addonElementPrefix__-panel .reader-typography button {
+  min-width: max(24px, 2em);
+}
+
+__addonElementPrefix__-panel .reader-typography input {
+  width: max(30px, 3ch + 8px);
+  min-width: 0;
+  margin: 0;
+  padding: 0 2px;
+  border: 0;
+  border-inline: 1px solid var(--reader-border);
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  box-sizing: border-box;
+  appearance: textfield;
+}
+
+/* Keep the options and font controls together when they fit. */
+__addonElementPrefix__-panel .page-tasks,
+__addonElementPrefix__-panel [role="status"],
+__addonElementPrefix__-panel .page-progress {
+  flex: 0 0 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+__addonElementPrefix__-panel .page-tasks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--reader-gap);
+}
+
+__addonElementPrefix__-panel .page-tasks button {
+  min-width: 0;
+  padding: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--reader-border);
+}
+
+__addonElementPrefix__-panel #__addonRef__-retranslate-page {
+  border-color: var(--reader-accent);
+  background: color-mix(in srgb, var(--reader-accent) 12%, transparent);
+}
+
+__addonElementPrefix__-panel .reader-toolbar button:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 30px color-mix(in srgb, currentColor 9%, transparent);
+}
+
+__addonElementPrefix__-panel .reader-toolbar button:disabled {
+  color: GrayText;
+  cursor: default;
+}
+
+__addonElementPrefix__-panel [role="status"] {
+  color: var(--fill-secondary);
+  font-size: 0.95em;
+  line-height: 1.35;
+  max-height: 5.4em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+__addonElementPrefix__-panel [role="status"]:empty {
+  display: none;
+}
+
+__addonElementPrefix__-panel .page-progress {
+  width: 100%;
+  height: 3px;
+  border: 0;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--reader-border);
+  appearance: none;
+}
+
+__addonElementPrefix__-panel .page-progress::-moz-progress-bar {
+  background: var(--reader-accent);
 }
 
 __addonElementPrefix__-panel __addonElementPrefix__-reading-pane {
@@ -84,14 +241,16 @@ __addonElementPrefix__-panel __addonElementPrefix__-reading-pane {
   min-height: 0;
   min-width: 0;
   overflow: auto;
-  padding: 6px;
+  padding: 5px 6px;
+  scroll-padding-block: 1em;
   user-select: text;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
-__addonElementPrefix__-panel [hidden] {
-  display: none !important;
+__addonElementPrefix__-reading-pane ::selection {
+  background: Highlight;
+  color: HighlightText;
 }
 
 __addonElementPrefix__-reading-pane h2 {
@@ -106,13 +265,8 @@ __addonElementPrefix__-reading-pane h3 {
   margin: 1em 0 0.5em;
 }
 
-__addonElementPrefix__-reading-pane .reading-body,
-__addonElementPrefix__-reading-pane .reading-abstract {
-  margin-bottom: 1em;
-}
-
 __addonElementPrefix__-reading-pane p {
-  margin: 0 0 0.75em;
+  margin: 0 0 0.85em;
 }
 
 __addonElementPrefix__-reading-pane .reading-authors,
@@ -124,8 +278,19 @@ __addonElementPrefix__-reading-pane .reading-reference {
 
 __addonElementPrefix__-reading-pane .reading-running,
 __addonElementPrefix__-reading-pane .reading-origin {
+  display: block;
   color: var(--fill-secondary);
-  font-size: 0.8em;
+  font-size: 0.9em;
+}
+
+__addonElementPrefix__-reading-pane .reading-origin button {
+  min-width: 2em;
+  margin-inline-start: 0.25em;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--reader-border);
+  border-radius: 4px;
 }
 
 __addonElementPrefix__-reading-pane .reading-equation {
@@ -152,14 +317,17 @@ __addonElementPrefix__-reading-pane .reading-original-media {
   margin: 0.5em auto;
   background: white;
 }
+
 __addonElementPrefix__-reading-pane .reading-inline-math {
   display: inline;
 }
+
 __addonElementPrefix__-reading-pane .reading-inline-media {
   display: inline-block;
   margin: 0;
   vertical-align: middle;
 }
+
 __addonElementPrefix__-reading-pane .reading-media-text {
   position: absolute;
   width: 1px;
@@ -168,9 +336,18 @@ __addonElementPrefix__-reading-pane .reading-media-text {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
 __addonElementPrefix__-reading-pane .equation-number {
   grid-column: 3;
   justify-self: end;
+}
+
+__addonElementPrefix__-reading-pane > :first-child {
+  margin-top: 0;
+}
+
+__addonElementPrefix__-reading-pane > :last-child {
+  margin-bottom: 0;
 }
 
 __addonElementPrefix__-reading-pane .reading-match {
@@ -179,124 +356,63 @@ __addonElementPrefix__-reading-pane .reading-match {
   border-radius: 3px;
 }
 
-__addonElementPrefix__-reading-pane [data-origins] {
+__addonElementPrefix__-reading-pane.page-result [data-origins] {
   cursor: pointer;
 }
 
-__addonElementPrefix__-panel .reader-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  padding: 8px;
-  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-  border-radius: 10px;
-  flex: none;
+__addonElementPrefix__-reading-pane.page-result > [data-origins] {
+  position: relative;
 }
 
-__addonElementPrefix__-panel .page-reading-mode {
-  display: contents;
+/* The paragraph is clickable; expose the same action on keyboard focus
+   without inserting a glyph into selected text or changing line breaks. */
+__addonElementPrefix__-reading-pane .reading-source-link {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-start: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+  color: CanvasText;
+  background: Canvas;
+  border: 1px solid var(--reader-border);
+  border-radius: 4px;
 }
 
-__addonElementPrefix__-panel .page-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  grid-column: 1;
-  grid-row: 1;
-  min-width: 0;
-}
-
-__addonElementPrefix__-panel .page-tasks {
-  display: grid;
-  grid-column: 1 / -1;
-  grid-row: 2;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 6px;
-}
-
-__addonElementPrefix__-panel .page-tasks button {
-  min-width: 0;
-  width: 100%;
-  box-sizing: border-box;
-  font: inherit;
-  padding: 7px 8px;
-  white-space: nowrap;
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 7px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
-
-__addonElementPrefix__-panel #__addonRef__-retranslate-page {
-  background: var(--color-accent, #2673c9);
-  border-color: transparent;
-  color: white;
-}
-
-__addonElementPrefix__-panel [role="switch"] {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 28px;
-  padding: 3px 7px;
-  font: inherit;
-  font-size: 0.9em;
-  color: inherit;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-__addonElementPrefix__-panel [role="switch"]::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.35;
-  flex: none;
-}
-
-__addonElementPrefix__-panel [role="switch"][aria-checked="true"] {
-  background: color-mix(in srgb, var(--color-accent, #2673c9) 14%, transparent);
-  border-color: color-mix(
-    in srgb,
-    var(--color-accent, #2673c9) 35%,
-    transparent
-  );
-}
-
-__addonElementPrefix__-panel [role="switch"][aria-checked="true"]::before {
-  background: var(--color-accent, #2673c9);
+__addonElementPrefix__-reading-pane .reading-source-link:focus-visible {
   opacity: 1;
 }
 
-__addonElementPrefix__-panel .reader-toolbar button:hover:not(:disabled) {
-  filter: brightness(0.92);
-  box-shadow: inset 0 0 0 30px color-mix(in srgb, currentColor 6%, transparent);
+__addonElementPrefix__-reading-pane .reading-source-link::before {
+  content: "";
+  display: block;
+  margin: auto;
+  width: 16px;
+  height: 16px;
+  mask: url(chrome://zotero/skin/16/universal/open-link.svg) center / contain
+    no-repeat;
+  background: currentColor;
 }
 
-__addonElementPrefix__-panel .reader-toolbar button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-__addonElementPrefix__-panel .reader-toolbar :is(button, input):focus-visible {
-  outline: 2px solid var(--color-accent, #2673c9);
+__addonElementPrefix__-panel :focus-visible {
+  outline: 2px solid var(--reader-accent);
   outline-offset: -2px;
 }
 
-__addonElementPrefix__-panel [role="status"] {
-  grid-column: 1 / -1;
-  grid-row: 3;
-  min-width: 0;
-  margin: 0;
-  color: var(--fill-secondary);
-  font-size: 0.85em;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
+__addonElementPrefix__-reading-pane > [data-origins]:focus-within {
+  outline: 2px solid var(--reader-accent);
+  outline-offset: 1px;
+}
+
+@media (forced-colors: active) {
+  __addonElementPrefix__-panel {
+    --reader-accent: Highlight;
+    --reader-border: ButtonText;
+  }
+
+  __addonElementPrefix__-panel .page-progress {
+    appearance: auto;
+  }
 }
