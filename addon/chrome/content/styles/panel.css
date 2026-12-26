@@ -1,5 +1,5 @@
 __addonElementPrefix__-panel {
-  --reader-gap: 5px;
+  --reader-gap: 3px;
   --reader-accent: var(--color-accent, AccentColor);
   --reader-border: color-mix(in srgb, currentColor 24%, transparent);
   display: flex;
@@ -28,20 +28,35 @@ __addonElementPrefix__-panel .separator {
   border-top: var(--material-border);
 }
 
-__addonElementPrefix__-panel > hbox {
+__addonElementPrefix__-panel .reader-menus,
+__addonElementPrefix__-panel hbox {
   display: flex;
   align-items: center;
   gap: var(--reader-gap);
   min-width: 0;
 }
 
-__addonElementPrefix__-panel > hbox > :is(button, toolbarbutton, menulist) {
+/* Wrap whole groups against the panel width, not the Zotero window. */
+__addonElementPrefix__-panel .reader-menus {
+  flex-wrap: wrap;
+}
+
+__addonElementPrefix__-panel #__addonRef__-engine {
+  flex: 1 1 13em;
+}
+
+__addonElementPrefix__-panel #__addonRef__-language {
+  flex: 2 1 16em;
+}
+
+__addonElementPrefix__-panel hbox > :is(button, toolbarbutton, menulist) {
   min-width: 0;
   margin: 0;
 }
 
-__addonElementPrefix__-panel > hbox > menulist {
+__addonElementPrefix__-panel .reader-menus menulist {
   flex: 1 1 0;
+  padding-block: 1px;
 }
 
 __addonElementPrefix__-panel .menulist-label {
@@ -53,6 +68,7 @@ __addonElementPrefix__-panel .menulist-label {
 
 __addonElementPrefix__-panel #__addonRef__-translate {
   flex: none;
+  padding: 2px 8px;
 }
 
 __addonElementPrefix__-panel .icon-button {
@@ -79,7 +95,7 @@ __addonElementPrefix__-panel .reader-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--reader-gap);
+  gap: var(--reader-gap) 8px;
   border-bottom: var(--material-border);
   padding-bottom: var(--reader-gap);
 }
@@ -96,7 +112,7 @@ __addonElementPrefix__-panel .page-actions {
 }
 
 __addonElementPrefix__-panel .reader-toolbar button {
-  min-height: max(24px, 1.8em);
+  min-height: max(24px, 1.65em);
   margin: 0;
   padding: 0;
   border: 0;
@@ -171,8 +187,6 @@ __addonElementPrefix__-panel .reader-typography input {
   appearance: textfield;
 }
 
-/* Keep the options and font controls together when they fit. */
-__addonElementPrefix__-panel .page-tasks,
 __addonElementPrefix__-panel [role="status"],
 __addonElementPrefix__-panel .page-progress {
   flex: 0 0 100%;
@@ -181,6 +195,8 @@ __addonElementPrefix__-panel .page-progress {
 }
 
 __addonElementPrefix__-panel .page-tasks {
+  flex: 1 1 14em;
+  min-width: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--reader-gap);
@@ -188,7 +204,7 @@ __addonElementPrefix__-panel .page-tasks {
 
 __addonElementPrefix__-panel .page-tasks button {
   min-width: 0;
-  padding: 4px;
+  padding: 2px 4px;
   white-space: normal;
   overflow-wrap: anywhere;
   border: 1px solid var(--reader-border);

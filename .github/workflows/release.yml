@@ -123,6 +123,7 @@ jobs:
             echo
             echo "민감한 PDF를 열기 전에는 Zotero 설정 → Zotero Translation Reader → Reading에서 Auto를 끄세요. 사이드바와 별도 창이 설정을 공유하며 재시작해도 유지됩니다. 선택 텍스트 자동 번역은 별도 기능입니다."
             echo
+            echo "- 공간이 충분할 때 읽기 도구를 두 줄로 배치하고, 좁은 사이드바에서는 그룹 단위로 줄을 바꿉니다."
             echo "- Read page는 저장본을 먼저 확인합니다. 새 번역을 요청하는 버튼은 저장본이 표시되면 Retranslate로 바뀝니다."
             echo "- Translate all은 진행률을 보여 주며, Cancel로 중단해도 완료된 페이지는 남습니다."
             echo "- 접힌 패널과 비활성 탭의 자동 요청을 막고, 두 창이 같은 요청을 중복하는 문제를 줄였습니다."

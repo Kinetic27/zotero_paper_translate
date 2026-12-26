@@ -58,10 +58,13 @@ function makePDF() {
   return pdf;
 }
 
-async function until(predicate: () => boolean) {
+async function until(
+  predicate: () => boolean,
+  message = "Reader state did not settle",
+) {
   const deadline = Date.now() + 10000;
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("Reader state did not settle");
+    if (Date.now() > deadline) assert.fail(message);
     await Zotero.Promise.delay(25);
   }
 }
@@ -871,7 +874,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       panel.render();
       const standaloneSource = panel.querySelector(
         ".page-source",
-      ) as HTMLElement;
+      ) as HTMLElement & { value: string };
       assert.equal(
         standaloneSource.getBoundingClientRect().height,
         0,
@@ -930,10 +933,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
           (panel.querySelector(".page-result") as XUL.Textbox).value ===
           "번역 결과",
       );
-      assert.equal(
-        (panel.querySelector(".page-source") as XUL.Textbox).value,
-        "Cache page 0",
-      );
+      assert.equal(standaloneSource.value, "Cache page 0");
       win.resizeTo(1200, 760);
       await Zotero.Promise.delay(150);
       const beforeResize = requests.length;
@@ -1019,6 +1019,59 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         beforeResize,
         "Resizing only reflows saved text",
       );
+      const box = (id: string) =>
+        panel
+          .querySelector(`#${config.addonRef}-${id}`)!
+          .getBoundingClientRect();
+      for (const width of [596, 466]) {
+        panel.style.width = `${width}px`;
+        const provider = box("services");
+        const read = box("translate");
+        const from = box("langfrom");
+        const to = box("langto");
+        const first = pageControl.getBoundingClientRect();
+        const font = box("font-increase");
+        const translate = box("retranslate-page");
+        const all = box("translate-all");
+        const bounds = panel.getBoundingClientRect();
+        for (const row of [
+          [provider, read, from, box("swap-language"), to],
+          [
+            first,
+            standaloneToggle.getBoundingClientRect(),
+            box("font-decrease"),
+            box("font-size"),
+            font,
+            translate,
+            all,
+          ],
+        ]) {
+          let edge = bounds.left;
+          for (const control of row) {
+            assert.isAbove(control.width, 0);
+            assert.isAtLeast(
+              control.left,
+              edge - 1,
+              `No overlaps at ${width}px`,
+            );
+            assert.closeTo(
+              control.y + control.height / 2,
+              row[0].y + row[0].height / 2,
+              2,
+              `Keep the toolbar to two control rows at ${width}px`,
+            );
+            edge = control.right;
+          }
+          assert.isAtMost(edge, bounds.right + 1);
+        }
+        assert.isAtLeast(first.top, provider.bottom - 1);
+        assert.isAtMost(
+          all.bottom - provider.top,
+          68,
+          "Leave space for the paper",
+        );
+      }
+      panel.style.removeProperty("width");
       win.resizeTo(360, 760);
       await Zotero.Promise.delay(150);
       const taskButtons = Array.from(
@@ -1098,6 +1151,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         "requires an open PDF reader tab",
       );
       application.pdfViewer!.currentPageNumber = 5;
+      await until(() => application.pdfViewer!.currentPageNumber === 5);
       await Zotero.Promise.delay(650);
       assert.equal(
         requests.length,
@@ -1105,13 +1159,23 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         "An inactive tab must not send page text",
       );
       application.pdfViewer!.currentPageNumber = 4;
+      await until(() => application.pdfViewer!.currentPageNumber === 4);
       Zotero.getMainWindow().Zotero_Tabs.select(reader.tabID);
       await until(() => !pageControl.disabled);
       await until(
         () => standaloneResult.querySelector(".reading-body") !== null,
       );
       assert.equal(pageControl.getAttribute("aria-checked"), "true");
-      assert.equal(requests.length, beforeResize);
+      assert.equal(
+        standaloneSource.value,
+        "Cache page 0",
+        "Reselecting the PDF restores the requested page",
+      );
+      assert.deepEqual(
+        requests.slice(beforeResize),
+        [],
+        "Returning to saved page 4 must not issue any provider requests",
+      );
     } finally {
       Zotero.getMainWindow().Zotero_Tabs.select(reader.tabID);
       win.close();
@@ -3208,6 +3272,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       matchWindow.close();
       await until(() => !closingLayer.isConnected);
       assert.equal(fixtureItem.numAnnotations(), annotationsBefore);
+      // Auto persists across windows. The saved-record checks below require
+      // manual mode, especially when the record is deliberately corrupted.
+      assert.equal(switchControl.getAttribute("aria-checked"), "true");
+      (switchControl as HTMLButtonElement).click();
       (fixtureReader as unknown as _ZoteroTypes.ReaderTab).close();
       fixtureReader = undefined;
       await until(() => source.value === "");
@@ -3230,6 +3298,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         `${elementPrefix}-panel`,
       )! as HTMLElement & { render(): void };
       reopened.render();
+      assert.equal(
+        reopened.querySelector('[role="switch"]')!.getAttribute("aria-checked"),
+        "false",
+      );
       const reopenedStatus = reopened.querySelector("[role=status]")!;
       const reopenedSource = reopened.querySelector(
         ".page-source",
@@ -3386,8 +3458,25 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       return translate(data);
     };
     try {
+      const win = Zotero.getMainWindow();
+      win.Zotero_Tabs.select(reader.tabID);
+      await until(
+        () => win.Zotero_Tabs.selectedID === reader.tabID,
+        "Reader tab was not selected before shutdown",
+      );
+      const section = body.closest("item-pane-custom-section")!;
+      (
+        section.querySelector("collapsible-section") as HTMLElement & {
+          open: boolean;
+        }
+      ).open = true;
+      (section.querySelector(".fullHeight") as HTMLElement).click();
+      application.pdfViewer!.currentPageNumber = 1;
       enable(true);
-      await until(() => result.value !== "");
+      await until(
+        () => result.value !== "" && status.textContent!.includes("Page 1"),
+        "First page did not load in the active reader before shutdown",
+      );
       slow = true;
       application.pdfViewer!.currentPageNumber = 2;
       body
@@ -3395,7 +3484,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
           `#${config.addonRef}-retranslate-page`,
         )!
         .click();
-      await until(() => !!resolveSlow);
+      await until(
+        () => !!resolveSlow,
+        "Second-page request did not reach the provider before shutdown",
+      );
       assert.exists(
         signal,
         "The real page task must carry its cancellation signal",

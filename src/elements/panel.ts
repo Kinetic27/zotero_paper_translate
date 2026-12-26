@@ -34,15 +34,17 @@ export class TranslatorPanel extends PluginCEBase {
   <html:link rel="localization" href="${config.addonRef}-panel.ftl" />
   <html:link rel="stylesheet" href="chrome://${config.addonRef}/content/styles/panel.css?v=${version}" />
 </linkset>
-<hbox id="engine" align="center">
-  <menulist id="services" native="true" aria-label="Translation service"><menupopup /></menulist>
-  <button id="translate" label="Read page" tooltiptext="Open the saved page translation, or translate if none exists.&#10;${build}" />
-</hbox>
-<hbox id="language" align="center">
-  <menulist id="langfrom" class="lang-menulist" native="true" aria-label="Source language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
-  <toolbarbutton id="swap-language" class="icon-button" aria-label="Swap languages" data-l10n-id="swapLanguage" />
-  <menulist id="langto" class="lang-menulist" native="true" aria-label="Target language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
-</hbox>
+<html:div class="reader-menus">
+  <hbox id="engine" align="center">
+    <menulist id="services" native="true" aria-label="Translation service"><menupopup /></menulist>
+    <button id="translate" label="Read page" tooltiptext="Open the saved page translation, or translate if none exists.&#10;${build}" />
+  </hbox>
+  <hbox id="language" align="center">
+    <menulist id="langfrom" class="lang-menulist" native="true" aria-label="Source language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
+    <toolbarbutton id="swap-language" class="icon-button" aria-label="Swap languages" data-l10n-id="swapLanguage" />
+    <menulist id="langto" class="lang-menulist" native="true" aria-label="Target language"><menupopup>${LANG_CODE.map((lang) => `<menuitem label="${lang.name}" value="${lang.code}" />`).join("\n")}</menupopup></menulist>
+  </hbox>
+</html:div>
 <html:div class="reader-toolbar">
   <div xmlns="http://www.w3.org/1999/xhtml" class="page-reading-mode">
     <div class="page-actions" role="group" aria-label="Reading options">
@@ -208,7 +210,9 @@ export class TranslatorPanel extends PluginCEBase {
       ["langfrom", "sourceLanguage"],
       ["langto", "targetLanguage"],
     ]) {
-      (this._queryID(id) as XUL.MenuList).value = String(getPref(pref));
+      const menu = this._queryID(id) as XUL.MenuList;
+      menu.value = String(getPref(pref));
+      menu.setAttribute("tooltiptext", menu.selectedItem?.label || menu.value);
     }
     this.applyTypography();
     renderPageReader(this);
