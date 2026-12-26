@@ -309,6 +309,16 @@ __addonElementPrefix__-reading-pane .reading-origin button {
   border-radius: 4px;
 }
 
+__addonElementPrefix__-reading-pane .reading-untranslated {
+  color: var(--reader-accent);
+  font-weight: 600;
+}
+
+__addonElementPrefix__-reading-pane .reading-untranslated + * {
+  border-inline-start: 2px solid var(--reader-accent);
+  padding-inline-start: 0.6em;
+}
+
 __addonElementPrefix__-reading-pane .reading-equation {
   text-align: center;
   white-space: pre-wrap;

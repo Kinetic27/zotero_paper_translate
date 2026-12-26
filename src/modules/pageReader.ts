@@ -11,6 +11,11 @@ import type Addon from "../addon";
 import { renderReadingMedia } from "./pdfMedia";
 import { reconstructStructuredPage } from "./pdfRegions";
 import { completeReadingPage } from "./pdfContinuation";
+import {
+  InvalidTranslation,
+  pdfRunText,
+  translateReadingBlock,
+} from "./pageTranslation";
 import type {
   ReadingBlock,
   ReadingPage,
@@ -27,8 +32,18 @@ import {
 
 const sessions = new Map<HTMLElement, PageReader>();
 type PageRequest = "auto" | "read" | "refresh";
-type PageUpdate = { tabID: string; page: number; error?: string };
+type PageUpdate = {
+  tabID: string;
+  page: number;
+  error?: string;
+  draft?: PageDraft;
+};
 type SourceJump = { tabID: string; page?: number };
+type PageDraft = {
+  identity: string;
+  source: ReadingPage;
+  translated: Map<ReadingBlock, ReadingBlock>;
+};
 type SourcePosition = {
   pageIndex?: number;
   rects?: number[][];
@@ -84,6 +99,8 @@ class PageReader {
   private activeController?: AbortController;
   private timer?: number;
   private cache = new Map<number, SavedPage>();
+  // One visible, unfinished page only. Never insert this into either cache.
+  private draft?: PageDraft;
   private pages = new Map<number, ReadingPage>();
   private document?: _ZoteroTypes.Reader.PDFDocumentProxy;
   private automatic = getPref("autoTranslatePage") === true;
@@ -187,7 +204,8 @@ class PageReader {
       if (this.reader?.tabID === tabID) this.markSourceJump(page);
     });
     this.listen(this.body, `${config.addonRef}-page-settled`, (event) => {
-      const { tabID, page, error } = (event as CustomEvent<PageUpdate>).detail;
+      const { tabID, page, error, draft } = (event as CustomEvent<PageUpdate>)
+        .detail;
       if (
         this.destroyed ||
         this.bulk ||
@@ -200,12 +218,17 @@ class PageReader {
       )
         return;
       // The global queue serializes providers. Settle queued Auto work before
-      // it can retry a failure in the other window. Don't share PDF data.
+      // it can retry a failure in the other window.
       if (error && this.pendingPage !== "auto") return;
       if (!error) this.cache.delete(page);
       this.advanceGeneration();
-      if (error) this.showPageStatus(`Page ${page}: ${error}`);
-      else void this.restoreSaved();
+      if (error) {
+        // Closing the other window must not invalidate these blocks. Copy
+        // only for a visible peer that was waiting on this exact page.
+        if (draft && this.canAutoRead() && (!this.result.value || this.draft))
+          this.displayDraft(structuredClone(draft));
+        this.showPageStatus(`Page ${page}: ${error}`);
+      } else void this.restoreSaved();
     });
     this.toggle = body.querySelector('[role="switch"]')!;
     this.status = body.querySelector('[role="status"]')!;
@@ -344,18 +367,46 @@ class PageReader {
       ? "Automatic page translation: ON. Unsaved text is sent to the selected service. Charges may apply."
       : "Automatic page translation: OFF";
   }
-  private display(source: ReadingBlock[], result: ReadingBlock[]) {
+  private displayDraft(draft: PageDraft) {
+    const source = draft.source.blocks;
+    this.display(
+      source,
+      source.map((block) => draft.translated.get(block) ?? block),
+      draft,
+    );
+  }
+  private display(
+    source: ReadingBlock[],
+    result: ReadingBlock[],
+    draft?: PageDraft,
+  ) {
+    this.draft = draft;
+    const missing =
+      draft &&
+      new Set(
+        source.filter(
+          (block) => block.translate && !draft.translated.has(block),
+        ),
+      );
     this.source.setBlocks(source);
-    this.result.setBlocks(result);
+    this.result.setBlocks(result, missing);
     // XULElementBase can remove controls before invoking destroy().
     if (this.destroyed) return;
     const refresh = this.control("retranslate-page") as HTMLButtonElement;
-    refresh.textContent = result.length ? "Retranslate" : "Translate";
+    refresh.textContent = draft
+      ? "Retry"
+      : result.length
+        ? "Retranslate"
+        : "Translate";
+    refresh.title = draft
+      ? "Retry unfinished paragraphs on this page"
+      : "Request a new translation; replace the saved result only on success";
     refresh.setAttribute("aria-label", `${refresh.textContent} current page`);
     (this.control("copy-raw") as XUL.Button).disabled = !source.length;
-    (this.control("copy-result") as XUL.Button).disabled = !result.length;
+    (this.control("copy-result") as XUL.Button).disabled =
+      !result.length || !!draft;
     (this.control("copy-both") as XUL.Button).disabled =
-      !source.length || !result.length;
+      !source.length || !result.length || !!draft;
   }
   private displaySaved(page: number, record: SavedPage) {
     this.display(record.source.blocks, record.result);
@@ -999,6 +1050,7 @@ class PageReader {
       pageNumber ===
         (application.pdfViewer?.currentPageNumber || application.page);
     let fromDisk = false;
+    let preview: PageDraft | undefined;
     try {
       const serviceID = String(getPref("translateSource"));
       const translator = this.instance.data.translate.services;
@@ -1018,6 +1070,8 @@ class PageReader {
         this.storageIdentity = storage.identity;
         this.pages.clear();
         this.cache.clear();
+        if (this.draft && storage.identity !== this.draft.identity)
+          this.display([], []);
       }
       const saved = fresh ? {} : await readSavedPage(storage, pageNumber);
       if (!current()) return;
@@ -1069,6 +1123,10 @@ class PageReader {
             "str" in item
               ? {
                   ...item,
+                  // A PDF font can map visible glyphs to control codes. Turn
+                  // them into separators before layout computes text offsets;
+                  // whitespace-only runs then never become translation tasks.
+                  str: pdfRunText(item.str),
                   transform: item.transform.map((value, index) =>
                     index === 4
                       ? value - left
@@ -1122,11 +1180,14 @@ class PageReader {
           this.pages.delete(this.pages.keys().next().value!);
         return rendered;
       };
-      const reading = await completeReadingPage(
-        pageNumber,
-        document.numPages,
-        load,
-      );
+      const retry =
+        this.draft?.identity === storage.identity &&
+        this.draft.source.page === pageNumber
+          ? this.draft
+          : undefined;
+      const reading =
+        retry?.source ??
+        (await completeReadingPage(pageNumber, document.numPages, load));
       if (!current()) return;
       const text = reading.blocks.map((block) => block.text).join("\n\n");
       if (!text) {
@@ -1150,163 +1211,84 @@ class PageReader {
         );
       if (visible() && !this.bulk)
         this.status.textContent = `Translating page ${pageNumber} · ${serviceID}…`;
-      const translated: ReadingBlock[] = [];
+      const request = async (raw: string) => {
+        await Zotero.Promise.delay(100);
+        if (!current()) throw new Error("Page read superseded");
+        const task: TranslateTask = {
+          id: `page-${pageNumber}`,
+          type: "custom",
+          raw,
+          result: "",
+          audio: [],
+          service: serviceID,
+          candidateServices: [],
+          itemId: this.reader?.itemID,
+          langfrom,
+          langto,
+          status: "waiting",
+          extraTasks: [],
+          signal: controller.signal,
+        };
+        // Providers execute in the plugin sandbox, never the custom-element window.
+        this.sentRequest = true;
+        await translator.runTranslationTask(task, {
+          noDisplay: true,
+          noCache: true,
+          noCheckZoteroItemLanguage: true,
+        });
+        if (!current()) throw new Error("Page read superseded");
+        if (task.status !== "success") throw new Error(task.result);
+        return task.result;
+      };
+      const draft = retry ?? {
+        identity: storage.identity,
+        source: reading,
+        translated: new Map<ReadingBlock, ReadingBlock>(),
+      };
+      let failure: string | undefined;
+      let consecutiveFailures = 0;
       for (const block of reading.blocks) {
+        if (draft.translated.has(block)) continue;
         if (!this.bulk)
-          this.showProgress(translated.length, reading.blocks.length);
-        if (
-          block.kind === "abstract" &&
-          /^Abstract[.:]?$/i.test(block.text.trim())
-        ) {
-          const labels: Record<string, string> = {
-            ko: "초록",
-            en: "Abstract",
-            ja: "要旨",
-            zh: "摘要",
-            fr: "Résumé",
-            de: "Zusammenfassung",
-            es: "Resumen",
-          };
-          translated.push({
-            ...block,
-            text: labels[langto.split(/[-_]/)[0]] || block.text,
-          });
-          continue;
-        }
-        if (!block.translate) {
-          translated.push({ ...block });
-          continue;
-        }
-        let markerPrefix = "MATH";
-        while (block.text.includes(`[${markerPrefix}_`))
-          markerPrefix = `X${markerPrefix}`;
-        const protectedMath = (block.inlineMath || []).map((span, index) => ({
-          span,
-          token: `[${markerPrefix}_${index}]`,
-          text: block.text.slice(span.start, span.end),
-        }));
-        let providerText = "",
-          from = 0,
-          proseText = "";
-        for (const math of protectedMath) {
-          const prose = block.text.slice(from, math.span.start);
-          providerText += prose + math.token;
-          proseText += prose;
-          from = math.span.end;
-        }
-        providerText += block.text.slice(from);
-        proseText += block.text.slice(from);
-        if (protectedMath.length && !/\p{L}/u.test(proseText)) {
-          translated.push({ ...block });
-          continue;
-        }
-        const chunks: string[] = [];
-        let remaining = providerText;
-        while (remaining.length > 1200) {
-          const window = remaining.slice(0, 1200);
-          const sentences = Array.from(window.matchAll(/[.!?]["'”’\])]*\s+/g));
-          const sentence = sentences
-            .filter((match) => match.index! > 400)
-            .at(-1);
-          let cut = sentence
-            ? sentence.index! + sentence[0].length
-            : window.lastIndexOf(" ");
-          if (cut < 1) cut = 1200;
-          const tokenStart = remaining.lastIndexOf(
-            `[${markerPrefix}_`,
-            cut - 1,
-          );
-          if (tokenStart >= 0 && remaining.indexOf("]", tokenStart) >= cut)
-            cut = tokenStart || remaining.indexOf("]", tokenStart) + 1;
-          chunks.push(remaining.slice(0, cut).trim());
-          remaining = remaining.slice(cut).trimStart();
-        }
-        if (remaining.trim()) chunks.push(remaining.trim());
-        const translations: string[] = [];
-        for (const raw of chunks) {
-          if (!current()) return;
-          await Zotero.Promise.delay(100);
-          if (!current()) return;
-          const task: TranslateTask = {
-            id: `page-${pageNumber}`,
-            type: "custom",
-            raw,
-            result: "",
-            audio: [],
-            service: serviceID,
-            candidateServices: [],
-            itemId: this.reader?.itemID,
+          this.showProgress(draft.translated.size, reading.blocks.length);
+        try {
+          const output = await translateReadingBlock(
+            block,
             langfrom,
             langto,
-            status: "waiting",
-            extraTasks: [],
-            signal: controller.signal,
-          };
-          // Providers execute in the plugin sandbox, never the custom-element window.
-          this.sentRequest = true;
-          await translator.runTranslationTask(task, {
-            noDisplay: true,
-            noCache: true,
-            noCheckZoteroItemLanguage: true,
-          });
+            request,
+          );
           if (!current()) return;
-          if (task.status !== "success") throw new Error(task.result);
-          if (!task.result.trim())
-            throw new Error("The provider returned an empty translation.");
+          draft.translated.set(block, output);
+          if (output !== block) consecutiveFailures = 0;
+        } catch (error) {
+          if (!current()) return;
+          // Never replace a successful reading with an incomplete retranslation.
+          if (visible() && !this.draft && this.result.value) throw error;
+          failure = error instanceof Error ? error.message : String(error);
+          // Keep reading past an isolated malformed result, but don't keep
+          // sending text on a provider outage or consecutive failures.
           if (
-            langfrom.split(/[-_]/)[0] !== langto.split(/[-_]/)[0] &&
-            ["body", "abstract", "footnote"].includes(block.kind) &&
-            (raw.match(/\p{Ll}{3,}/gu) || []).length >= 12 &&
-            /[.!?:;]/.test(raw) &&
-            task.result.replace(/\s+/g, " ").trim() ===
-              raw.replace(/\s+/g, " ").trim()
+            !(error instanceof InvalidTranslation) ||
+            ++consecutiveFailures >= 2
           )
-            throw new Error(
-              "The provider returned the original prose unchanged. No replacement was saved; check the source/target languages and retry Translate.",
-            );
-          translations.push(task.result);
+            break;
         }
-        let resultText = translations
-          .map((text) => text.replace(/\s*\n\s*/g, " ").trim())
-          .join(" ");
-        const restoredMath: NonNullable<ReadingBlock["inlineMath"]> = [];
-        if (protectedMath.length) {
-          const found = protectedMath
-            .map((math) => {
-              const start = resultText.indexOf(math.token);
-              if (
-                start < 0 ||
-                resultText.indexOf(math.token, start + math.token.length) >= 0
-              )
-                throw new Error(
-                  "The provider changed or omitted an inline equation marker. No replacement was saved; retry Translate or choose another provider.",
-                );
-              return { ...math, start };
-            })
-            .sort((a, b) => a.start - b.start);
-          let restored = "",
-            end = 0;
-          for (const math of found) {
-            restored += resultText.slice(end, math.start);
-            const start = restored.length;
-            restored += math.text;
-            restoredMath.push({ ...math.span, start, end: restored.length });
-            end = math.start + math.token.length;
-          }
-          restored += resultText.slice(end);
-          if (restored.includes(`[${markerPrefix}_`))
-            throw new Error(
-              "The provider returned an unknown inline equation marker. No replacement was saved.",
-            );
-          resultText = restored;
-        }
-        translated.push({
-          ...block,
-          text: resultText,
-          ...(restoredMath.length ? { inlineMath: restoredMath } : {}),
-        });
       }
       if (!current()) return;
+      if (failure !== undefined) {
+        if (visible()) {
+          ++this.savedViewEpoch;
+          preview = draft;
+          this.displayDraft(draft);
+        }
+        throw new Error(
+          `Incomplete translation. ${failure} Use Retry to resume.`,
+        );
+      }
+      const translated = reading.blocks.map(
+        (block) => draft.translated.get(block)!,
+      );
       const completed = { source: reading, result: translated };
       await writeSavedPage(storage, pageNumber, completed);
       if (!current()) return;
@@ -1346,6 +1328,7 @@ class PageReader {
             tabID: this.reader!.tabID,
             page: pageNumber,
             error: this.lastReadError,
+            draft: preview,
           } satisfies PageUpdate,
           this.body,
         );

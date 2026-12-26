@@ -57,7 +57,7 @@ export class TranslatorPanel extends PluginCEBase {
       <button id="font-increase" type="button" aria-label="Increase font size" title="Increase font size">A+</button>
     </div>
     <div class="page-tasks" role="group" aria-label="Translation actions">
-      <button id="retranslate-page" type="button" title="Request a new translation; replace the saved result only on success">Translate</button>
+      <button id="retranslate-page" type="button">Translate</button>
       <button id="translate-all" type="button">Translate all</button>
     </div>
     <p role="status" aria-live="polite"></p>

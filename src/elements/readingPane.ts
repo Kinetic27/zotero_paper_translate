@@ -12,7 +12,7 @@ export class ReadingPane extends HTMLElement {
       text ? [{ kind: "body", text, translate: true, origins: [] }] : [],
     );
   }
-  setBlocks(blocks: ReadingBlock[]) {
+  setBlocks(blocks: ReadingBlock[], untranslated?: ReadonlySet<ReadingBlock>) {
     const isResult = this.classList.contains("page-result");
     this.blocks = isResult
       ? blocks
@@ -202,6 +202,19 @@ export class ReadingPane extends HTMLElement {
           }
           label.append(link);
         }
+        fragment.append(label);
+      }
+      if (untranslated?.has(block)) {
+        const label = doc.createElementNS(
+          "http://www.w3.org/1999/xhtml",
+          "small",
+        );
+        label.className = "reading-origin reading-untranslated";
+        label.textContent = /^ko(?:[-_]|$)/i.test(
+          String(getPref("targetLanguage")),
+        )
+          ? "미번역 · 원문 표시"
+          : "Not translated · Original text";
         fragment.append(label);
       }
       fragment.append(element);

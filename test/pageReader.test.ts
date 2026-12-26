@@ -17,7 +17,7 @@ const longPageText = Array(40)
  */
 function makePDF() {
   const texts = [
-    "First page text",
+    "First|page~text\n| ~\n}",
     "Second page text",
     "",
     ...Array.from({ length: 12 }, (_, i) => `Cache page ${i}`),
@@ -26,7 +26,7 @@ function makePDF() {
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     `<< /Type /Pages /Kids [${texts.map((_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${texts.length} >>`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode ${4 + texts.length * 2} 0 R >>`,
   ];
   for (const [i, text] of texts.entries()) {
     objects.push(
@@ -35,13 +35,21 @@ function makePDF() {
     const stream = text
       ? `BT /F1 12 Tf 72 720 Td ${text
           .split("\n")
-          .map((line) => `(${line}) Tj 0 -14 Td`)
+          .map((line) => `(${line}) Tj 0 -${i === 0 ? 60 : 14} Td`)
           .join(" ")} ET`
       : "";
     objects.push(
       `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
     );
   }
+  // Broken font mappings produce control codes both inside a word group
+  // and in a separate run of PDF glyphs with no translatable characters.
+  const cmap = `begincmap
+1 begincodespacerange <00> <FF> endcodespacerange
+1 beginbfrange <20> <7B> <0020> endbfrange
+  3 beginbfchar <7C> <0000> <7E> <0001> <7D> <200B> endbfchar
+endcmap`;
+  objects.push(`<< /Length ${cmap.length} >>\nstream\n${cmap}\nendstream`);
   let pdf = "%PDF-1.4\n";
   const offsets = [0];
   objects.forEach((object, i) => {
@@ -84,8 +92,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
   let resolveSlow: (() => void) | undefined;
   let slow = false;
   let fail = false;
+  let emptyResponse = false;
   let echoProse = false;
-  let inlineFailure: "drop" | "duplicate" | undefined;
+  let inlineFailure: "drop" | "duplicate" | "invisible" | undefined;
   const originalRequest = Zotero.HTTP.request;
   const saved = new Map<string, string | number | boolean>();
   let path: string;
@@ -139,6 +148,8 @@ describe("PDF page reader with stubbed provider HTTP", function () {
           resolveSlow = resolve;
         });
       if (fail) throw new Error("Test provider unavailable");
+      if (emptyResponse || query === "\x00 \x01")
+        return { status: 200, response: [[["", ""]]] };
       let response = "번역 결과";
       if (query.startsWith("The energy ") && query.includes("[MATH_0]"))
         response =
@@ -148,7 +159,10 @@ describe("PDF page reader with stubbed provider HTTP", function () {
               ? "[MATH_0]와 [MATH_0]입니다."
               : "보존량은 [MATH_0]이며 이 문장은 번역됩니다.";
       else if (query.startsWith("A tensor ") && query.includes("[MATH_0]"))
-        response = "관측값은 [MATH_0]에 저장됩니다.";
+        response =
+          inlineFailure === "invisible"
+            ? String.fromCodePoint(0x200b, 0x2060)
+            : "관측값은 [MATH_0]에 저장됩니다.";
       else if (
         query.startsWith("The two variables ") &&
         query.includes("[MATH_0]")
@@ -551,8 +565,14 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     assert.isNull(body.querySelector(`#${config.addonRef}-concat-container`));
     assert.lengthOf(body.querySelectorAll(`${elementPrefix}-reading-pane`), 2);
     translate();
-    await until(() => result.value === "번역 결과");
-    await until(() => status.textContent!.includes("· saved"));
+    await until(() => /· saved|empty translation/.test(status.textContent!));
+    assert.deepEqual(
+      requests,
+      ["First page text"],
+      "PDF control glyphs must not reach the provider",
+    );
+    assert.equal(result.value, "번역 결과");
+    assert.include(status.textContent!, "· saved");
     const firstTranslationCount = requests.length;
     translate();
     await until(() => status.textContent!.includes("saved"));
@@ -747,6 +767,22 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         ["Cache page 0"],
         "A second visible panel must not automatically retry a failed provider request",
       );
+      for (const view of [body, panel]) {
+        assert.include(
+          view.querySelector(".page-result")!.textContent!,
+          "Cache page 0",
+        );
+        assert.exists(view.querySelector(".reading-untranslated"));
+        assert.equal(
+          view.querySelector(`#${config.addonRef}-retranslate-page`)!
+            .textContent,
+          "Retry",
+        );
+        assert.isTrue(
+          view.querySelector<XUL.Button>(`#${config.addonRef}-copy-result`)!
+            .disabled,
+        );
+      }
       fail = false;
       translate();
       await until(
@@ -1310,6 +1346,24 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       beforeReopen + 2,
       "Upper manual retry also forces a fresh request after failure",
     );
+    try {
+      emptyResponse = true;
+      reread();
+      await until(() => status.textContent!.includes("empty translation"));
+      assert.equal(
+        result.value,
+        "번역 결과",
+        "Empty prose cannot replace a saved translation",
+      );
+    } finally {
+      emptyResponse = false;
+    }
+    const afterEmpty = requests.length;
+    translate();
+    await until(() => status.textContent!.includes("saved, cached"));
+    assert.equal(result.value, "번역 결과");
+    assert.equal(requests.length, afterEmpty);
+    beforeReopen = afterEmpty;
     const secrets = JSON.parse(String(getPref("secretObj")));
     secrets.storageProof = "private-token-must-not-be-persisted";
     setPref("secretObj", JSON.stringify(secrets));
@@ -1317,7 +1371,7 @@ describe("PDF page reader with stubbed provider HTTP", function () {
     await until(() => status.textContent!.includes("· saved"));
     assert.equal(
       requests.length,
-      beforeReopen + 3,
+      beforeReopen + 1,
       "Explicit retranslate bypasses both caches",
     );
     const root = PathUtils.join(
@@ -1777,6 +1831,9 @@ describe("PDF page reader with stubbed provider HTTP", function () {
   });
 
   it("reads authored scientific geometry with overlapping full paragraphs independently of navigation order", async function () {
+    // This case traverses the 44-page fixture, retries a partial translation
+    // and reopens the PDF. Each individual UI wait still has a 10s deadline.
+    this.timeout(120000);
     enable(false);
     setPref("targetLanguage", "ko");
     const fixturePath = PathUtils.join(
@@ -2474,7 +2531,63 @@ describe("PDF page reader with stubbed provider HTTP", function () {
       assert.closeTo(wideOrigins[0].rects[0][0], 54, 1);
       assert.closeTo(wideOrigins[0].rects[0][2], 550, 1);
       const beforeInline = requests.length;
-      await translatePage(29);
+      fixtureApplication.pdfViewer!.currentPageNumber = 29;
+      await until(() =>
+        fixtureStatus.textContent!.includes("Page 29 has not been translated"),
+      );
+      inlineFailure = "invisible";
+      fixturePanel
+        .querySelector(`#${config.addonRef}-translate`)!
+        .dispatchEvent(new (Zotero.getMainWindow() as any).Event("command"));
+      await until(() =>
+        /empty translation|inline equation marker|· saved/.test(
+          fixtureStatus.textContent!,
+        ),
+      );
+      assert.include(fixtureStatus.textContent!, "empty translation");
+      assert.include(
+        translated.value,
+        "보존량은",
+        "Earlier translated paragraphs remain readable",
+      );
+      assert.include(
+        translated.value,
+        "A tensor ",
+        "The failed paragraph retains the source",
+      );
+      assert.include(
+        translated.value,
+        "잠재 차원",
+        "A single bad paragraph does not hide later text",
+      );
+      assert.notInclude(translated.value, "[MATH_");
+      assert.lengthOf(translated.querySelectorAll(".reading-inline-math"), 5);
+      assert.lengthOf(translated.querySelectorAll(".reading-untranslated"), 1);
+      const root = PathUtils.join(
+        Zotero.DataDirectory.dir,
+        config.addonRef,
+        "page-translations",
+      );
+      for (const directory of await IOUtils.getChildren(root)) {
+        assert.isFalse(
+          await IOUtils.exists(PathUtils.join(directory, "page-29.json")),
+          "A temporary preview is not a completed saved translation",
+        );
+      }
+      const retry = fixturePanel.querySelector<HTMLButtonElement>(
+        `#${config.addonRef}-retranslate-page`,
+      )!;
+      assert.equal(retry.textContent, "Retry");
+      const beforeRetry = requests.length;
+      inlineFailure = undefined;
+      retry.click();
+      await until(() => fixtureStatus.textContent!.includes("· saved"));
+      assert.lengthOf(requests.slice(beforeRetry), 1);
+      assert.include(requests[beforeRetry], "A tensor [MATH_0]");
+      assert.notInclude(translated.value, "A tensor ");
+      assert.isNull(translated.querySelector(".reading-untranslated"));
+      assert.equal(retry.textContent, "Retranslate");
+      visitedPages.add(29);
       const inlineSource = Array.from(
         source.querySelectorAll(".reading-inline-math"),
       ) as HTMLElement[];
@@ -3362,11 +3475,6 @@ describe("PDF page reader with stubbed provider HTTP", function () {
         ["E=mc2", "RN(P2+C)", "y3", "x2", "Dclass"],
       );
       assert.equal(requests.length, afterNavigation);
-      const root = PathUtils.join(
-        Zotero.DataDirectory.dir,
-        config.addonRef,
-        "page-translations",
-      );
       let inlinePath = "";
       for (const directory of await IOUtils.getChildren(root)) {
         const file = PathUtils.join(directory, "page-29.json");

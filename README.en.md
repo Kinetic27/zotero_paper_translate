@@ -31,7 +31,7 @@ Installing the XPI does not require Node, npm, or a Codex executable.
 
 ## Use
 
-**Automatic page translation (Auto) defaults to on for both new installations and upgrades.** Earlier versions did not save the page Auto setting. This is separate from automatic translation of selected text.
+**Automatic page translation (Auto) defaults to on for new installations and upgrades from 2.4.43 or earlier.** Upgrades preserve a saved Auto preference. This is separate from automatic translation of selected text.
 
 1. Under **Service**, choose a translation service and source and target languages (e.g., **English → Korean**). For services that require a key or sign-in, see [Translation services](#translation-services).
 2. Under **Reading**, choose whether to translate pages automatically. **Turn Auto off here before opening a sensitive PDF.** You can also adjust font size and line spacing.
@@ -47,6 +47,8 @@ With Auto off, opening or navigating a PDF only displays saved translations. Set
 | **Original**                    | Shows or hides the extracted original text.                                                                                                                     |
 | Font size                       | Updates the same value as in settings without requesting a new translation.                                                                                     |
 | **Open in standalone window**   | Opens a separate reading window.                                                                                                                                |
+
+**Partial translations:** Unfinished paragraphs are marked and shown in the original language. On the same page, **Retry** sends only unfinished paragraphs. Partial results are not saved; leaving the page or changing settings may require translating them again. A failed retranslation never replaces a completed translation.
 
 If the PDF content, service, languages, or model change, the reader looks for a translation that matches the new settings.
 
